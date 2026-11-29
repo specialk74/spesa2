@@ -58,10 +58,18 @@ pub fn db_path(dir: &Path) -> PathBuf {
     dir.join("database.db")
 }
 
-/// Opens the database with a 5 s busy timeout (same as Python's `sqlite3`).
+/// How long to wait for a database locked by another connection before giving
+/// up with "database is locked". Long on purpose: on the Raspberry Pi's SD card a
+/// commit normally takes a few ms, but while the kernel writes back a few MB (e.g.
+/// 30 s after a deploy) each `fsync` can take seconds, and a commit makes several:
+/// 5 s (Python's default) was measured not to be enough. Waiting is harmless: on
+/// the phone the change is already shown.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Opens the database, waiting up to [`BUSY_TIMEOUT`] when it is locked.
 pub fn open(path: &Path) -> rusqlite::Result<Connection> {
     let conn = Connection::open(path)?;
-    conn.busy_timeout(Duration::from_secs(5))?;
+    conn.busy_timeout(BUSY_TIMEOUT)?;
     Ok(conn)
 }
 

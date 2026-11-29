@@ -46,6 +46,9 @@ fi
 source deploy.env
 : "${PI_HOST:?manca in deploy.env}" "${PI_SERVICES:?manca in deploy.env}" "${PI_PORTS:?manca in deploy.env}"
 PI_DIR=${PI_DIR:-spesa-rs}
+# deploy backups of the program and of `site` kept on the Pi (older ones are removed
+# after a successful deploy; any version can be reinstalled with --release)
+KEEP_BACKUPS=${KEEP_BACKUPS:-3}
 BUILDER=${BUILDER:-zigbuild}
 # owner/repo on GitHub, for the releases: from deploy.env or from the `origin` remote
 GITHUB_REPO=${GITHUB_REPO:-$(git remote get-url origin | sed -E 's#^.*github\.com[:/]##; s#\.git$##')}
@@ -187,6 +190,13 @@ EOF
 step "Copio i file nuovi (*.new)"
 scp -q -o BatchMode=yes -r "$SITE" "$PI_HOST:$PI_DIR/site.new"
 [[ $CSS_ONLY == 1 ]] || scp -q -o BatchMode=yes "$SPESA_BIN" "$PI_HOST:$PI_DIR/spesa.new"
+# Write the copied files to the SD card now. Otherwise the kernel does it ~30 s
+# later, while the app is in use: on the Pi's SD card that makes every fsync slow
+# for tens of seconds, and SQLite commits wait so long the app says
+# "database is locked".
+step "Scrivo i file sulla scheda SD (sync)"
+remote <<<'sync'
+echo "  fatto"
 
 # --- 4. Sostituzione e riavvio ------------------------------------------------
 step "Sostituisco i file$([[ $CSS_ONLY == 1 ]] && echo '' || echo " e riavvio: $PI_SERVICES")"
@@ -231,6 +241,9 @@ done
 [[ $ok == 1 ]]
 EOF
 then
+    # only now, with the new version working: keep the last KEEP_BACKUPS backups
+    step "Pulizia: tengo gli ultimi $KEEP_BACKUPS backup di programma e frontend"
+    remote "$PI_DIR" "$KEEP_BACKUPS" < tools/prune-backups.sh
     step "Fatto: v$VERSION sul Pi. Dal telefono basta ricaricare la pagina."
 else
     step "Verifica FALLITA. Per tornare indietro, sul Pi:"

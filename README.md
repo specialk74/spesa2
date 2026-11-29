@@ -226,6 +226,12 @@ tools/deploy-rpi.sh --css            # solo il frontend (es. style/main.css), se
   stessa versione: altrimenti lo script si ferma, perché pagina e WASM di versioni diverse
   bloccano la pagina.
 
+Prima di sostituire i file lo script salva il programma e `site` attuali in
+`~/spesa-rs/backup/*-prima-<data>`; dopo un deploy riuscito tiene solo gli ultimi 3
+(`KEEP_BACKUPS` in `deploy.env`, `tools/prune-backups.sh`). Se il deploy fallisce non cancella
+niente. Dopo la copia fa `sync`: la scheda SD del Pi, mentre scrive qualche MB, rallenta
+tanto che SQLite risponderebbe "database is locked".
+
 `deploy.env` è escluso da git. Serve l'accesso ssh con chiave e `sudo` senza password per
 `systemctl` sul Pi. Il repository GitHub delle release è preso dal remote `origin` (o da
 `GITHUB_REPO` in `deploy.env`).
