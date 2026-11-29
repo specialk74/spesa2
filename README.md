@@ -139,6 +139,11 @@ da `tools/backup-db.sh`, vedi sotto). Se il backup è fallito, o l'ultimo riusci
 giallo in cima a tutte le pagine e, con `--telegram`, arriva un messaggio; un altro avvisa quando
 il problema è risolto.
 
+Lo stesso avviso (nell'app e su Telegram) segnala anche i problemi della lista di Alexa: subito
+se il login non è più valido (va rifatto `tools/alexa_login.py`), dopo un'ora se la
+sincronizzazione fallisce per altri motivi (rete, risposte inattese di Amazon), così un breve
+disservizio non disturba.
+
 "Spesa finita..." parte appena la lista si svuota (il server si accorge di ogni modifica al
 database appena succede, vedi "Aggiornamento automatico"); il file di stato del backup è controllato ogni 10 minuti (il
 backup si fa una volta al giorno), e un messaggio Telegram non riuscito viene ritentato con la

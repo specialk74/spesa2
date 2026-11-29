@@ -5,10 +5,13 @@
 //!   Telegram (it was the separate `telegram_bot` program, run by cron). The last
 //!   count is kept in `<data>/last_number.txt`, as before, so a restart does not
 //!   send the message again.
-//! - **database backup**: `tools/backup-db.sh` writes the result of every run to a
-//!   status file. A failed backup, or no backup for too long, becomes a problem
-//!   shown at the top of the app ([`backup_problem`]) and sent once to Telegram;
-//!   another message says when it is fixed.
+//! - **problems** ([`Problem`]): something that stopped working and needs a hand,
+//!   shown at the top of the app ([`problems`]) and sent once to Telegram, with
+//!   another message when it is fixed:
+//!   - database backup: `tools/backup-db.sh` writes the result of every run to a
+//!     status file; a failed backup, or no backup for too long, is a problem;
+//!   - Alexa: the synchronization reports its problems with [`set_problem`]
+//!     (see `alexa::spawn`).
 //!
 //! Telegram is configured in `<data>/config.ini`, as for the Python app:
 //!
@@ -18,9 +21,9 @@
 //! TELEGRAM_CHAT_ID = -100123456
 //! ```
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::RwLock;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use anyhow::Context;
@@ -33,12 +36,49 @@ pub const INTERVAL: Duration = Duration::from_secs(10 * 60);
 
 const SHOPPING_DONE: &str = "Spesa finita...";
 
-/// Problem with the database backup, shown at the top of the app.
-static BACKUP_PROBLEM: RwLock<Option<String>> = RwLock::new(None);
+// ---------------------------------------------------------------------------
+// Problems
 
-/// Current problem with the database backup, if any.
-pub fn backup_problem() -> Option<String> {
-    BACKUP_PROBLEM.read().ok()?.clone()
+/// What a problem is about; each one has at most one current problem.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Problem {
+    Backup,
+    Alexa,
+}
+
+impl Problem {
+    fn label(self) -> &'static str {
+        match self {
+            Problem::Backup => "Backup dei database",
+            Problem::Alexa => "Lista di Alexa",
+        }
+    }
+}
+
+/// Current problems.
+static PROBLEMS: Mutex<BTreeMap<Problem, String>> = Mutex::new(BTreeMap::new());
+/// Wakes the checks up when a problem changes, to tell Telegram at once.
+static PROBLEMS_CHANGED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// Sets (`Some`) or clears (`None`) the problem of `what`.
+pub fn set_problem(what: Problem, problem: Option<String>) {
+    let Ok(mut problems) = PROBLEMS.lock() else { return };
+    let changed = match problem {
+        Some(p) => problems.insert(what, p.clone()).as_ref() != Some(&p),
+        None => problems.remove(&what).is_some(),
+    };
+    if changed {
+        PROBLEMS_CHANGED.notify_one();
+    }
+}
+
+/// Current problems, as shown at the top of the app ("Backup dei database: …").
+pub fn problems() -> Vec<String> {
+    current_problems().iter().map(|(what, p)| format!("{}: {p}", what.label())).collect()
+}
+
+fn current_problems() -> BTreeMap<Problem, String> {
+    PROBLEMS.lock().map(|p| p.clone()).unwrap_or_default()
 }
 
 // ---------------------------------------------------------------------------
@@ -200,11 +240,11 @@ pub struct Config {
 
 /// Starts the checks: at every change of the database (`changes`, from
 /// [`crate::db::watch_changes`], so "Spesa finita..." leaves as soon as the list
-/// is empty) and anyway every [`INTERVAL`] (backup status file, retry of a failed
-/// Telegram message). Must be called inside the Tokio runtime.
+/// is empty), when a problem changes, and anyway every [`INTERVAL`] (backup status
+/// file, retry of a failed Telegram message). Must be called inside the Tokio runtime.
 pub fn spawn(config: Config, mut changes: tokio::sync::watch::Receiver<u64>) {
     tokio::spawn(async move {
-        let mut checker = Checker { config, notified_problem: None, last_error: None };
+        let mut checker = Checker { config, notified: BTreeMap::new(), last_error: None };
         let mut watching = true;
         loop {
             // database, files and Telegram are blocking: off the async runtime
@@ -222,6 +262,7 @@ pub fn spawn(config: Config, mut changes: tokio::sync::watch::Receiver<u64>) {
             };
             tokio::select! {
                 changed = changes.changed(), if watching => watching = changed.is_ok(),
+                () = PROBLEMS_CHANGED.notified() => {}
                 () = tokio::time::sleep(INTERVAL) => {}
             }
         }
@@ -230,8 +271,8 @@ pub fn spawn(config: Config, mut changes: tokio::sync::watch::Receiver<u64>) {
 
 struct Checker {
     config: Config,
-    /// Backup problem already sent to Telegram.
-    notified_problem: Option<String>,
+    /// Problems already sent to Telegram.
+    notified: BTreeMap<Problem, String>,
     /// Last error, logged only once.
     last_error: Option<String>,
 }
@@ -248,14 +289,27 @@ impl Checker {
         if let Some(file) = &config.backup_status {
             let status = std::fs::read_to_string(file).ok();
             let problem = backup_problem_at(status.as_deref(), crate::db::now(), config.backup_max_age);
-            if let Ok(mut current) = BACKUP_PROBLEM.write() {
-                current.clone_from(&problem);
+            set_problem(Problem::Backup, problem);
+        }
+        // tell Telegram what changed since the last message
+        let current = current_problems();
+        let whats: std::collections::BTreeSet<Problem> =
+            current.keys().chain(self.notified.keys()).copied().collect();
+        for what in whats {
+            let (before, now) = (self.notified.get(&what), current.get(&what));
+            if before == now {
+                continue;
             }
-            if problem != self.notified_problem {
-                match notify_backup(config.telegram.as_ref(), &self.notified_problem, &problem) {
-                    Ok(()) => self.notified_problem = problem,
-                    Err(e) => errors.push(format!("backup notice: {e:#}")),
-                }
+            match notify_problem(config.telegram.as_ref(), what, before.is_some(), now) {
+                Ok(()) => match now {
+                    Some(p) => {
+                        self.notified.insert(what, p.clone());
+                    }
+                    None => {
+                        self.notified.remove(&what);
+                    }
+                },
+                Err(e) => errors.push(format!("{} notice: {e:#}", what.label())),
             }
         }
         // log each error once, not at every check
@@ -289,16 +343,17 @@ fn check_shopping_done(data_dir: &Path, telegram: &Telegram) -> anyhow::Result<(
         .with_context(|| format!("writing {}", last_number_file.display()))
 }
 
-/// Tells Telegram about a new backup problem, or that the previous one is fixed.
-fn notify_backup(
+/// Tells Telegram about a new problem, or that the previous one is fixed.
+fn notify_problem(
     telegram: Option<&Telegram>,
-    before: &Option<String>,
-    now: &Option<String>,
+    what: Problem,
+    had_problem: bool,
+    now: Option<&String>,
 ) -> anyhow::Result<()> {
-    let text = match (before, now) {
-        (_, Some(problem)) => format!("⚠️ SpesaApp: {problem}"),
-        (Some(_), None) => "✅ SpesaApp: il backup dei database funziona di nuovo".to_string(),
-        (None, None) => return Ok(()),
+    let text = match (had_problem, now) {
+        (_, Some(problem)) => format!("⚠️ SpesaApp – {}: {problem}", what.label()),
+        (true, None) => format!("✅ SpesaApp – {}: funziona di nuovo", what.label()),
+        (false, None) => return Ok(()),
     };
     eprintln!("notify: {text}");
     match telegram {
@@ -340,6 +395,40 @@ mod tests {
         assert!(backup_problem_at(Some(&failed), now, MAX_AGE).unwrap().ends_with("copia fallita"));
         assert!(backup_problem_at(None, now, MAX_AGE).unwrap().contains("nessun backup"));
         assert!(backup_problem_at(Some("rotto"), now, MAX_AGE).unwrap().contains("illeggibile"));
+    }
+
+    #[test]
+    fn problems_are_set_and_cleared() {
+        set_problem(Problem::Alexa, Some("login non valido".into()));
+        assert!(problems().contains(&"Lista di Alexa: login non valido".to_string()));
+        set_problem(Problem::Alexa, None);
+        assert!(!problems().iter().any(|p| p.starts_with("Lista di Alexa")));
+    }
+
+    #[test]
+    fn backup_problem_is_noticed_and_then_cleared() {
+        let dir = std::env::temp_dir().join(format!("spesa-notify-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let status = dir.join("db-backup.status");
+        let config = Config {
+            data_dir: dir.clone(),
+            telegram: None,
+            backup_status: Some(status.clone()),
+            backup_max_age: MAX_AGE,
+        };
+        let mut checker = Checker { config, notified: BTreeMap::new(), last_error: None };
+        let now = crate::db::now();
+
+        std::fs::write(&status, format!("time={now}\nok=0\nmessage=copia fallita\n")).unwrap();
+        checker.run();
+        assert!(checker.notified.get(&Problem::Backup).unwrap().ends_with("copia fallita"));
+        assert!(problems().iter().any(|p| p.starts_with("Backup dei database: backup fallito")));
+
+        std::fs::write(&status, format!("time={now}\nok=1\nmessage=\n")).unwrap();
+        checker.run();
+        assert!(!checker.notified.contains_key(&Problem::Backup));
+        assert!(!problems().iter().any(|p| p.starts_with("Backup dei database")));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

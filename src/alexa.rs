@@ -376,16 +376,27 @@ fn language_for(domain: &str) -> &'static str {
 /// Starts the background synchronization: every `interval` the Alexa shopping
 /// list is moved to the SpesaApp database. Errors are logged once; after a
 /// login error the next attempts are spaced out (10 minutes).
+///
+/// Problems are reported to [`crate::notify`] (top of the app, Telegram): a login
+/// error at once, other errors (network, unexpected answers) only when they last
+/// longer than [`OTHER_ERRORS_TOLERATED`], so a short outage stays silent.
 pub fn spawn(login_file: PathBuf, interval: Duration) -> anyhow::Result<()> {
+    use crate::notify::{Problem, set_problem};
+
     let mut alexa = Alexa::load(&login_file)?;
     std::thread::Builder::new().name("alexa-sync".into()).spawn(move || {
         let mut last_error: Option<String> = None;
+        // start and first message of the current run of errors: the problem keeps
+        // that text, so a message that changes at every attempt sends no new notice
+        let mut failing_since: Option<(std::time::Instant, String)> = None;
         loop {
             let pause = match alexa.sync(|name| crate::db::with_db(|conn| crate::db::add_from_voice(conn, name))) {
                 Ok(moved) => {
                     if last_error.take().is_some() {
                         eprintln!("alexa: sync working again");
                     }
+                    failing_since = None;
+                    set_problem(Problem::Alexa, None);
                     if moved > 0 {
                         eprintln!("alexa: {moved} item(s) moved to the list");
                     }
@@ -395,11 +406,22 @@ pub fn spawn(login_file: PathBuf, interval: Duration) -> anyhow::Result<()> {
                     let msg = e.to_string();
                     if last_error.as_ref() != Some(&msg) {
                         eprintln!("alexa: {msg}");
-                        last_error = Some(msg);
+                        last_error = Some(msg.clone());
                     }
+                    let (since, first_msg) =
+                        failing_since.get_or_insert_with(|| (std::time::Instant::now(), msg.clone()));
                     match e {
-                        AlexaError::Auth(_) => Duration::from_secs(600).max(interval),
-                        AlexaError::Other(_) => interval,
+                        AlexaError::Auth(_) => {
+                            set_problem(Problem::Alexa, Some(msg));
+                            Duration::from_secs(600).max(interval)
+                        }
+                        AlexaError::Other(_) => {
+                            if since.elapsed() >= OTHER_ERRORS_TOLERATED {
+                                let problem = format!("la sincronizzazione non funziona da più di un'ora ({first_msg})");
+                                set_problem(Problem::Alexa, Some(problem));
+                            }
+                            interval
+                        }
                     }
                 }
             };
@@ -408,6 +430,9 @@ pub fn spawn(login_file: PathBuf, interval: Duration) -> anyhow::Result<()> {
     })?;
     Ok(())
 }
+
+/// How long network errors and the like can last before they become a problem.
+const OTHER_ERRORS_TOLERATED: Duration = Duration::from_secs(3600);
 
 #[cfg(test)]
 mod tests {

@@ -376,7 +376,7 @@ fn load_state_at(conn: &Connection, now: i64) -> rusqlite::Result<State> {
             conn,
             "SELECT id, name, category, count FROM spesa WHERE toTake=1 ORDER BY category, name",
         )?,
-        backup_problem: None, // filled by api::get_state
+        problems: Vec::new(), // filled by api::get_state
     })
 }
 

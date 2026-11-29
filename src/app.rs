@@ -257,7 +257,7 @@ fn Header(link: &'static str) -> impl IntoView {
             ctx.state.get().and_then(|s| s.err()).map(|e| e.to_string())
         })
     };
-    let backup_problem = move || ctx.state.get().and_then(|s| s.ok()).and_then(|s| s.backup_problem);
+    let problems = move || ctx.state.get().and_then(|s| s.ok()).map(|s| s.problems).unwrap_or_default();
     view! {
         <nav class="navbar navbar-dark bg-dark">
             <div class="container-fluid">
@@ -274,9 +274,9 @@ fn Header(link: &'static str) -> impl IntoView {
                     {e}
                 </div>
             })}
-            {move || backup_problem().map(|p| view! {
-                <div class="alert alert-warning m-1 py-1">"⚠️ Backup dei database: " {p}</div>
-            })}
+            {move || problems().into_iter().map(|p| view! {
+                <div class="alert alert-warning m-1 py-1">"⚠️ " {p}</div>
+            }).collect_view()}
         </Transition>
     }
 }
@@ -289,16 +289,28 @@ fn NewProductForm() -> impl IntoView {
     let category = RwSignal::new(String::new());
     let invalid = RwSignal::new(false);
 
+    // This form is not inside a <Transition/>, where reading the state resource
+    // is a hydration hazard (Leptos warns about it). An effect, which may read it,
+    // copies the catalog into a plain signal; effects run only in the browser,
+    // and the suggestions are empty anyway while the page is rendered.
+    let catalog = RwSignal::new(Vec::<Product>::new());
+    Effect::new(move |_| {
+        if let Some(Ok(state)) = ctx.state.get() {
+            catalog.set(state.catalog);
+        }
+    });
     let suggestions = Signal::derive(move || {
-        let catalog = ctx.loaded().catalog;
-        suggest_products(&catalog, &name.get(), MAX_SUGGESTIONS)
-            .into_iter()
-            .map(|p| Suggestion {
-                label: p.name.clone(),
-                hint: format!("{} · {}", p.category, category_label(p.category)),
-                value: p.category.to_string(),
-            })
-            .collect()
+        let query = name.get();
+        catalog.with(|catalog| {
+            suggest_products(catalog, &query, MAX_SUGGESTIONS)
+                .into_iter()
+                .map(|p| Suggestion {
+                    label: p.name.clone(),
+                    hint: format!("{} · {}", p.category, category_label(p.category)),
+                    value: p.category.to_string(),
+                })
+                .collect()
+        })
     });
     let select = Callback::new(move |s: Suggestion| {
         name.set(s.label);
