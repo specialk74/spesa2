@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="it">
+<head>
+	<meta charset="utf-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1">
+	<title>SpesaApp</title>
+	<meta name="description" content="SpesaApp: lista della spesa per uso personale e familiare, con backup su Google Drive.">
+	<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main>
+	<header>
+		<svg viewBox="0 0 512 512" aria-hidden="true">
+			<rect width="512" height="512" fill="#212529"/>
+			<path d="M112 152h46l40 178h178l34-134H174" fill="none" stroke="#fff" stroke-width="30" stroke-linecap="round" stroke-linejoin="round"/>
+			<path d="M226 246h120" stroke="#198754" stroke-width="26" stroke-linecap="round"/>
+			<circle cx="222" cy="386" r="26" fill="#fff"/>
+			<circle cx="350" cy="386" r="26" fill="#fff"/>
+		</svg>
+		<div>
+			<h1>SpesaApp</h1>
+			<div class="muted">Lista della spesa per uso personale e familiare</div>
+		</div>
+	</header>
+
+	<p>
+		SpesaApp è una lista della spesa web, scritta in Rust, che gira su un server privato di casa
+		(un Raspberry Pi) e si usa dal telefono. Non è un servizio pubblico: non ci sono iscrizioni né
+		account, la usano solo le persone di famiglia.
+	</p>
+
+	<h2>Perché accede a Google Drive</h2>
+	<p>
+		Ogni notte il server salva una copia compressa dei propri database e la carica su Google Drive
+		del proprietario, nella cartella <code>SpesaApp-backup</code>, per poterli recuperare se il
+		server si guasta.
+	</p>
+	<p>
+		L'accesso usa il permesso <code>drive.file</code>: SpesaApp vede e gestisce <strong>solo i file
+		che crea lei</strong> (i backup) e non può leggere nessun altro file del Drive.
+	</p>
+
+	<h2>Codice e contatti</h2>
+	<p>
+		Il codice sorgente è pubblico su
+		<a href="https://github.com/specialk74/spesa2">github.com/specialk74/spesa2</a>.
+		Per domande o segnalazioni si può aprire una
+		<a href="https://github.com/specialk74/spesa2/issues">issue su GitHub</a>.
+	</p>
+
+	<footer>
+		<a href="privacy.html">Informativa sulla privacy</a>
+	</footer>
+</main>
+</body>
+</html>

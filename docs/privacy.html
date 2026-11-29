@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="it">
+<head>
+	<meta charset="utf-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1">
+	<title>SpesaApp: privacy</title>
+	<meta name="description" content="Informativa sulla privacy di SpesaApp e uso dei dati di Google Drive.">
+	<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main>
+	<h1>Informativa sulla privacy</h1>
+	<p class="muted">SpesaApp · ultimo aggiornamento: 29 novembre 2026</p>
+
+	<p>
+		SpesaApp è una lista della spesa per uso personale e familiare, installata su un server
+		privato di casa (vedi la <a href="./">pagina principale</a>). Questa informativa spiega quali
+		dati tratta e, in particolare, come usa l'accesso a Google Drive.
+	</p>
+
+	<h2>Dati della lista della spesa</h2>
+	<p>
+		I prodotti della lista, le categorie e lo storico degli acquisti restano nel database del
+		server di casa. Non vengono inviati ad altri servizi, se non come copia di backup su Google
+		Drive (vedi sotto). SpesaApp non usa cookie di profilazione, statistiche o pubblicità.
+	</p>
+
+	<h2>Dati di Google</h2>
+	<p>
+		SpesaApp chiede a Google un solo permesso, <code>https://www.googleapis.com/auth/drive.file</code>,
+		che consente di accedere <strong>solo ai file creati da SpesaApp stessa</strong>. Lo usa per:
+	</p>
+	<ul>
+		<li>caricare ogni notte una copia compressa dei database nella cartella <code>SpesaApp-backup</code>
+			del Drive del proprietario;</li>
+		<li>elencare e cancellare le copie più vecchie di 90 giorni in quella cartella.</li>
+	</ul>
+	<p>
+		SpesaApp non legge, non modifica e non vede altri file del Drive, né l'email, i contatti o
+		altri dati dell'account Google.
+	</p>
+	<p>
+		Il token di accesso rilasciato da Google è conservato solo sul server di casa e non viene
+		condiviso con nessuno. I dati ottenuti tramite le API di Google non vengono venduti, ceduti a
+		terzi, usati per pubblicità o per addestrare modelli di intelligenza artificiale.
+	</p>
+	<p>
+		L'uso delle informazioni ricevute dalle API di Google rispetta le
+		<a href="https://developers.google.com/terms/api-services-user-data-policy">Norme sui dati
+		utente dei servizi API di Google</a>, inclusi i requisiti di uso limitato (Limited Use).
+	</p>
+
+	<h2>Revocare l'accesso</h2>
+	<p>
+		L'accesso a Google Drive si può revocare in ogni momento da
+		<a href="https://myaccount.google.com/permissions">Account Google → Sicurezza → App di terze
+		parti con accesso all'account</a>. I backup già caricati restano nel Drive finché non vengono
+		cancellati.
+	</p>
+
+	<h2>Contatti</h2>
+	<p>
+		Per domande su questa informativa si può aprire una
+		<a href="https://github.com/specialk74/spesa2/issues">issue su GitHub</a>.
+	</p>
+
+	<footer>
+		<a href="./">SpesaApp</a> ·
+		<a href="https://github.com/specialk74/spesa2">codice sorgente</a>
+	</footer>
+</main>
+</body>
+</html>

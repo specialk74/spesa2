@@ -1,0 +1,84 @@
+/* Pagine pubbliche di SpesaApp (GitHub Pages): home e privacy policy. */
+
+:root {
+	--bg: #ffffff;
+	--fg: #212529;
+	--muted: #6c757d;
+	--line: #dee2e6;
+	--link: #146c43;
+	color-scheme: light dark;
+}
+
+@media (prefers-color-scheme: dark) {
+	:root {
+		--bg: #1b1e21;
+		--fg: #e9ecef;
+		--muted: #adb5bd;
+		--line: #343a40;
+		--link: #75b798;
+	}
+}
+
+* {
+	box-sizing: border-box;
+}
+
+body {
+	margin: 0;
+	background: var(--bg);
+	color: var(--fg);
+	font: 17px/1.6 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+}
+
+main {
+	max-width: 40rem;
+	margin: 0 auto;
+	padding: 2rem 16px 3rem;
+}
+
+header {
+	display: flex;
+	align-items: center;
+	gap: 1rem;
+	margin-bottom: 1.5rem;
+}
+
+header svg {
+	width: 64px;
+	height: 64px;
+	border-radius: 14px;
+	flex: none;
+}
+
+h1 {
+	margin: 0;
+	font-size: 1.8rem;
+	line-height: 1.2;
+}
+
+h2 {
+	margin-top: 2rem;
+	font-size: 1.2rem;
+}
+
+a {
+	color: var(--link);
+}
+
+/* long addresses (e.g. the Google permission) wrap instead of widening the page */
+code,
+a {
+	overflow-wrap: anywhere;
+}
+
+.muted,
+footer {
+	color: var(--muted);
+}
+
+footer {
+	margin-top: 3rem;
+	padding-top: 1rem;
+	border-top: 1px solid var(--line);
+	font-size: 0.9rem;
+}

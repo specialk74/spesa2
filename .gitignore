@@ -11,4 +11,5 @@ __pycache__/
 
 /deploy.env
 /personal_doc
+.DS_Store
 
