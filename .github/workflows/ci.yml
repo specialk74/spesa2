@@ -32,7 +32,7 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0 # tools/version.sh counts the commits
 
@@ -72,7 +72,7 @@ jobs:
       - name: Frontend (target/site)
         run: cargo leptos build --release
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 24 # built-in WebSocket and node:sqlite
 
@@ -106,7 +106,7 @@ jobs:
           } > dist/notes.md
           cat dist/notes.md
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: spesa-rpi
           path: |
@@ -127,7 +127,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: spesa-rpi
           path: dist
