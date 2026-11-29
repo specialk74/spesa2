@@ -9,6 +9,9 @@ name: CI
 on:
   push:
   pull_request:
+  # started by the "automerge" job below, after merging a Dependabot update: a merge
+  # made with the workflow's token does not start a "push" run by itself
+  workflow_dispatch:
 
 # a newer push on the same branch makes the older run useless
 concurrency:
@@ -115,8 +118,11 @@ jobs:
   release:
     name: Release
     needs: build
-    # only pushes on main of this repository (never pull requests)
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    # only main of this repository, after a push or after an automatic merge
+    # (never pull requests)
+    if: >-
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+      && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -140,3 +146,44 @@ jobs:
             --target "$GITHUB_SHA" \
             --title "SpesaApp $VERSION" \
             --notes-file dist/notes.md
+
+  # Dependabot pull requests with minor or patch updates are merged by themselves
+  # once everything above passed (tests in Chrome included); major updates wait
+  # for a merge by hand. Then the CI runs on main and makes the release, which the
+  # Pi installs by itself.
+  automerge:
+    name: Unione automatica (Dependabot, minori e patch)
+    needs: build
+    if: >-
+      github.event_name == 'pull_request'
+      && github.event.pull_request.user.login == 'dependabot[bot]'
+      && github.repository == 'specialk74/spesa2'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # merge
+      pull-requests: write
+      actions: write # start the CI on main
+    steps:
+      - name: Tipo di aggiornamento
+        id: meta
+        uses: dependabot/fetch-metadata@v2
+        with:
+          github-token: ${{ github.token }}
+
+      - name: Unione e pipeline su main
+        if: >-
+          steps.meta.outputs.update-type == 'version-update:semver-minor'
+          || steps.meta.outputs.update-type == 'version-update:semver-patch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          UPDATE: ${{ steps.meta.outputs.update-type }}
+        run: |
+          echo "### $UPDATE: unione automatica" >> "$GITHUB_STEP_SUMMARY"
+          gh pr merge "$PR_URL" --merge --repo "$GITHUB_REPOSITORY"
+          gh workflow run ci.yml --repo "$GITHUB_REPOSITORY" --ref main
+
+      - name: Aggiornamento maggiore
+        if: steps.meta.outputs.update-type == 'version-update:semver-major'
+        run: |
+          echo "### Aggiornamento maggiore: da unire a mano" >> "$GITHUB_STEP_SUMMARY"

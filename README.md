@@ -216,8 +216,15 @@ numero sbagliato.
 `.github/dependabot.yml`: ogni lunedì GitHub apre delle pull request con gli aggiornamenti delle
 crate (minori e patch tutte insieme; Leptos a parte, perché anche un passaggio 0.8 → 0.9 può
 richiedere modifiche al codice; le versioni maggiori ognuna per conto suo) e delle azioni di
-GitHub. La pipeline le controlla (test dell'interfaccia compresi): se è verde, unirla crea una
-nuova versione, che il Pi installa da solo.
+GitHub. La pipeline le controlla (test dell'interfaccia compresi).
+
+Gli aggiornamenti **minori e patch** si uniscono da soli: se tutta la pipeline è verde, il job
+`automerge` di `ci.yml` unisce la pull request e fa ripartire la pipeline su `main` (un'unione
+fatta con il token della pipeline non la fa partire da sola), che crea la release; il Pi la
+installa da solo. Gli aggiornamenti **maggiori** restano aperti, da unire a mano su GitHub.
+Attenzione: per le crate ancora a 0.x (es. `tower-http` 0.6 → 0.7) Dependabot considera
+"minore" anche un cambio che in Rust è incompatibile: a proteggere sono la compilazione e i
+test, e sul Pi il ritorno automatico alla versione precedente.
 
 ## Aggiornamento automatico del Raspberry Pi
 
