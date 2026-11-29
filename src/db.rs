@@ -477,6 +477,44 @@ pub fn restore(conn: &mut Connection, id: i64) -> rusqlite::Result<()> {
     tx.commit()
 }
 
+/// Undoes "put back on the list": the product leaves the list without counting
+/// as a purchase, and gets back its previous category. Does nothing if it is no
+/// longer on the list.
+pub fn unlist(conn: &Connection, id: i64, category: i64) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE spesa SET toTake=0, count=MAX(count-1, 0), category=? WHERE id=? AND toTake=1",
+        params![category, id],
+    )?;
+    Ok(())
+}
+
+/// Undoes "non ora".
+pub fn unpostpone(conn: &Connection, id: i64) -> rusqlite::Result<()> {
+    conn.execute("DELETE FROM postponed WHERE spesa_id=?", [id])?;
+    Ok(())
+}
+
+/// Renames a product, wherever it is (list or catalog). Returns the name of
+/// another product that already has that name (ignoring case), in which case
+/// nothing changes. An empty name changes nothing.
+pub fn rename(conn: &Connection, id: i64, name: &str) -> rusqlite::Result<Option<String>> {
+    let name = normalize_name(name);
+    if name.is_empty() {
+        return Ok(None);
+    }
+    let taken: Option<String> = conn
+        .query_row(
+            "SELECT name FROM spesa WHERE name = ? COLLATE NOCASE AND id != ?",
+            params![name, id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if taken.is_none() {
+        conn.execute("UPDATE spesa SET name=? WHERE id=?", params![name, id])?;
+    }
+    Ok(taken)
+}
+
 /// Changes the category of a product.
 pub fn set_category(conn: &Connection, id: i64, category: i64) -> rusqlite::Result<()> {
     conn.execute("UPDATE spesa SET category=? WHERE id=?", params![category, id])?;
@@ -541,6 +579,51 @@ mod tests {
         assert_eq!(parse_lista_line("[x] 1 66"), None);
         assert_eq!(parse_lista_line("[x] a 66 Pane"), None);
         assert_eq!(parse_lista_line(""), None);
+    }
+
+    #[test]
+    fn renames_unless_the_name_is_taken() {
+        let conn = memory_db();
+        add_product(&conn, "Latte", 52).unwrap();
+        add_product(&conn, "Pane", 1).unwrap();
+        let id = |name: &str| -> i64 {
+            conn.query_row("SELECT id FROM spesa WHERE name=?", [name], |r| r.get(0)).unwrap()
+        };
+        let (latte, pane) = (id("Latte"), id("Pane"));
+        assert_eq!(rename(&conn, latte, " Latte intero ").unwrap(), None);
+        assert_eq!(id("Latte intero"), latte);
+        assert_eq!(rename(&conn, pane, "latte INTERO").unwrap(), Some("Latte intero".into()));
+        assert_eq!(id("Pane"), pane);
+        assert_eq!(rename(&conn, pane, "pane").unwrap(), None); // own name, other case
+        assert_eq!(id("pane"), pane);
+        assert_eq!(rename(&conn, pane, "  ").unwrap(), None);
+        assert_eq!(id("pane"), pane);
+    }
+
+    #[test]
+    fn undo_put_back_and_postpone() {
+        let mut conn = memory_db();
+        add_product(&conn, "Latte", 52).unwrap();
+        let id: i64 = conn.query_row("SELECT id FROM spesa", [], |r| r.get(0)).unwrap();
+        take(&mut conn, id).unwrap();
+        let row = |conn: &Connection| -> (i64, i64, i64) {
+            conn.query_row("SELECT toTake, count, category FROM spesa WHERE id=?", [id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap()
+        };
+        let before = row(&conn);
+        put_back(&conn, id, "Latte", 99).unwrap();
+        assert_eq!(row(&conn).0, 1);
+        unlist(&conn, id, 52).unwrap();
+        assert_eq!(row(&conn), before);
+        unlist(&conn, id, 7).unwrap(); // not on the list: nothing changes
+        assert_eq!(row(&conn), before);
+
+        postpone(&conn, id, 5).unwrap();
+        unpostpone(&conn, id).unwrap();
+        let left: i64 = conn.query_row("SELECT COUNT(*) FROM postponed", [], |r| r.get(0)).unwrap();
+        assert_eq!(left, 0);
     }
 
     #[test]

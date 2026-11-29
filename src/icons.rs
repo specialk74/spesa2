@@ -22,6 +22,12 @@ fn Icon(path: &'static str) -> impl IntoView {
     }
 }
 
+/// Check mark: confirm.
+#[component]
+pub fn IconCheck() -> impl IntoView {
+    view! { <Icon path="M4 12.5l5 5L20 6.5"/> }
+}
+
 /// Cross: dismiss.
 #[component]
 pub fn IconClose() -> impl IntoView {

@@ -42,6 +42,27 @@ pub async fn postpone_product(id: i64, days: i64) -> Result<(), ServerFnError> {
     crate::db::run(move |conn| crate::db::postpone(conn, id, days)).await
 }
 
+/// Undoes "put back on the list" (see `db::unlist`).
+#[server]
+pub async fn unlist_product(id: i64, category: i64) -> Result<(), ServerFnError> {
+    crate::db::run(move |conn| crate::db::unlist(conn, id, category)).await
+}
+
+/// Undoes "non ora".
+#[server]
+pub async fn unpostpone_product(id: i64) -> Result<(), ServerFnError> {
+    crate::db::run(move |conn| crate::db::unpostpone(conn, id)).await
+}
+
+/// Renames a product; fails if another product already has that name.
+#[server]
+pub async fn rename_product(id: i64, name: String) -> Result<(), ServerFnError> {
+    match crate::db::run(move |conn| crate::db::rename(conn, id, &name)).await? {
+        None => Ok(()),
+        Some(taken) => Err(ServerFnError::new(format!("Esiste già un prodotto chiamato \"{taken}\""))),
+    }
+}
+
 /// Marks a product as bought.
 #[server]
 pub async fn take_product(id: i64) -> Result<(), ServerFnError> {

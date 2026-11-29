@@ -52,12 +52,18 @@ cargo leptos build --release
   In cima, **"Da ricomprare"** propone i prodotti che è ora di ricomprare in base a quanto spesso li
   prendi: per ogni prodotto calcola l'intervallo tipico tra due acquisti (mediana degli ultimi 5) e lo
   propone dal 90% di quell'intervallo, con l'indicazione "ogni settimana · ultima volta 8 giorni fa".
-  La freccia lo mette in lista; la **×** ("non ora") lo nasconde per un altro intervallo. Servono
-  almeno due acquisti registrati con l'ora per prodotto
+  Toccare la riga lo mette in lista; la **×** ("non ora") lo nasconde per un altro intervallo.
+  Servono almeno due acquisti registrati con l'ora per prodotto
 - `/spesa2`: la lista della spesa, raggruppata e colorata per categoria. In fondo, **"Tolti di
   recente"** mostra gli ultimi 20 prodotti tolti, dal più recente, con l'ora ("oggi 10:32").
-  La freccia rimette il prodotto in lista se è stato tolto per sbaglio
+  Toccare la riga rimette il prodotto in lista se è stato tolto per sbaglio
 - il titolo nella barra in alto passa da una pagina all'altra
+- **toccare una riga** fa l'azione della riga (preso, rimetti in lista...); in basso compare per
+  5 secondi un avviso come **"Preso: Latte · Annulla"** per annullarla (anche "non ora" e
+  "rimetti in lista": conteggio degli acquisti e categoria tornano come prima)
+- **tenere premuta una riga** (mezzo secondo) permette di rinominare il prodotto: Invio o ✓
+  salva, Esc o ✕ annulla. Se il nome è già di un altro prodotto, compare un errore e non cambia
+  niente. Scorrere la pagina non attiva la modifica
 
 ### Aggiornamento automatico
 

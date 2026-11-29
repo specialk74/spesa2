@@ -2,16 +2,17 @@
 
 use std::time::Duration;
 
-use leptos::ev::{KeyboardEvent, SubmitEvent};
+use leptos::ev::{KeyboardEvent, MouseEvent, PointerEvent, SubmitEvent};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use leptos_meta::{MetaTags, Stylesheet, Title, provide_meta_context};
 use leptos_router::components::{Route, Router, Routes};
 use leptos_router::path;
 
-use crate::icons::{IconClose, IconPlus};
+use crate::icons::{IconCheck, IconClose, IconPlus};
 use crate::api::{
-    add_product, get_state, postpone_product, put_back, restore_product, set_category, take_product,
+    add_product, get_state, postpone_product, put_back, rename_product, restore_product,
+    set_category, take_product, unlist_product, unpostpone_product,
 };
 use crate::model::{
     Product, Removed, State, Suggested, category_color, category_label, describe_ago,
@@ -24,6 +25,10 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Server-Sent Events endpoint notifying database changes.
 pub const EVENTS_URL: &str = "/api/events";
 const MAX_SUGGESTIONS: usize = 15;
+/// How long the "Annulla" notice stays after tapping a row.
+const UNDO_TIME: Duration = Duration::from_secs(5);
+/// How long a row must be pressed to rename the product.
+const LONG_PRESS: Duration = Duration::from_millis(500);
 
 /// HTML document around the app.
 pub fn shell(options: LeptosOptions) -> impl IntoView {
@@ -70,6 +75,32 @@ struct Ctx {
     refresh: RwSignal<u32>,
     /// Last error of a server call, shown under the navbar.
     error: RwSignal<Option<String>>,
+    /// Last tap on a row that can be undone, shown at the bottom for [`UNDO_TIME`].
+    undo: RwSignal<Option<Undo>>,
+}
+
+/// What the "Annulla" notice undoes.
+#[derive(Clone)]
+struct Undo {
+    /// "Preso: Latte"
+    text: String,
+    action: UndoAction,
+    /// `done` of the row that was tapped: shown again when undone.
+    row: RwSignal<bool>,
+    /// Tells notices apart, so that an old timer does not hide a newer notice.
+    serial: u64,
+}
+
+#[derive(Clone, Copy)]
+enum UndoAction {
+    /// Undo "taken".
+    Restore(i64),
+    /// Undo "put back on the list": back to this category.
+    Unlist(i64, i64),
+    /// Undo "put back" from "Tolti di recente".
+    Take(i64),
+    /// Undo "non ora".
+    Unpostpone(i64),
 }
 
 impl Ctx {
@@ -77,10 +108,44 @@ impl Ctx {
         self.state.get().and_then(Result::ok).unwrap_or_default()
     }
 
+    /// Shows the "Annulla" notice for the tap on `row` just done.
+    fn offer_undo(self, text: String, action: UndoAction, row: RwSignal<bool>) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SERIAL: AtomicU64 = AtomicU64::new(0);
+        let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
+        self.undo.set(Some(Undo { text, action, row, serial }));
+        set_timeout(
+            move || {
+                if self.undo.with_untracked(|u| u.as_ref().is_some_and(|u| u.serial == serial)) {
+                    self.undo.set(None);
+                }
+            },
+            UNDO_TIME,
+        );
+    }
+
+    /// Undoes the tap of the notice.
+    fn undo(self) {
+        let Some(undo) = self.undo.get_untracked() else { return };
+        self.undo.set(None);
+        // the row may be gone already (the state was reloaded): then it comes back with the data
+        let _ = undo.row.try_set(false);
+        match undo.action {
+            UndoAction::Restore(id) => self.mutate(restore_product(id)),
+            UndoAction::Unlist(id, category) => self.mutate(unlist_product(id, category)),
+            UndoAction::Take(id) => self.mutate(take_product(id)),
+            UndoAction::Unpostpone(id) => self.mutate(unpostpone_product(id)),
+        }
+    }
+
     /// Runs a server call, then reloads the state.
     fn mutate(self, call: impl Future<Output = Result<(), ServerFnError>> + 'static) {
         spawn_local(async move {
-            self.error.set(call.await.err().map(|e| e.to_string()));
+            // the server's own message ("Esiste già...") without "error running server function"
+            self.error.set(call.await.err().map(|e| match e {
+                ServerFnError::ServerError(msg) => msg,
+                e => e.to_string(),
+            }));
             self.refresh.update(|n| *n += 1);
         });
     }
@@ -98,7 +163,7 @@ pub fn App() -> impl IntoView {
     provide_meta_context();
     let refresh = RwSignal::new(0u32);
     let state = Resource::new(move || refresh.get(), |_| get_state());
-    provide_context(Ctx { state, refresh, error: RwSignal::new(None) });
+    provide_context(Ctx { state, refresh, error: RwSignal::new(None), undo: RwSignal::new(None) });
     // Effects run only in the browser: reload whenever the database changes.
     Effect::new(move |_| listen_db_changes(refresh));
 
@@ -111,6 +176,25 @@ pub fn App() -> impl IntoView {
                 <Route path=path!("/spesa2") view=ListPage/>
             </Routes>
         </Router>
+        <UndoNotice/>
+    }
+}
+
+/// "Preso: Latte · Annulla", at the bottom of the screen after tapping a row.
+#[component]
+fn UndoNotice() -> impl IntoView {
+    let ctx = ctx();
+    move || {
+        ctx.undo.get().map(|u| {
+            view! {
+                <div class="undo-notice" role="status">
+                    <span class="undo-text">{u.text}</span>
+                    <button class="btn btn-link undo-btn" type="button" on:click=move |_| ctx.undo()>
+                        "Annulla"
+                    </button>
+                </div>
+            }
+        })
     }
 }
 
@@ -195,23 +279,27 @@ fn SuggestedRow(suggested: Suggested) -> impl IntoView {
     let Suggested { product, every_days, days_ago } = suggested;
     let done = RwSignal::new(false);
     let (id, name, category) = (product.id, product.name.clone(), product.category);
-    let add = move |ev: SubmitEvent| {
-        ev.prevent_default();
-        done.set(true);
-        ctx.mutate(put_back(id, name.clone(), category));
+    let add = {
+        let name = name.clone();
+        move |ev: SubmitEvent| {
+            ev.prevent_default();
+            done.set(true);
+            ctx.mutate(put_back(id, name.clone(), category));
+            ctx.offer_undo(format!("In lista: {name}"), UndoAction::Unlist(id, category), done);
+        }
     };
-    let later = move |_| {
-        done.set(true);
-        ctx.mutate(postpone_product(id, every_days));
+    let later = {
+        let name = name.clone();
+        move |_| {
+            done.set(true);
+            ctx.mutate(postpone_product(id, every_days));
+            ctx.offer_undo(format!("Non ora: {name}"), UndoAction::Unpostpone(id), done);
+        }
     };
+    let detail = format!("{} · ultima volta {}", describe_every(every_days), describe_ago(days_ago));
     view! {
         <form class="input-group input-group-sm row-item suggested" class:d-none=done on:submit=add>
-            <button class="form-control name row-btn" type="submit" title="Metti in lista">
-                {product.name}
-                <small class="freq">
-                    {describe_every(every_days)} " · ultima volta " {describe_ago(days_ago)}
-                </small>
-            </button>
+            <RowName id name title="Metti in lista" detail/>
             <button
                 class="btn btn-outline-secondary btn-icon btn-later"
                 type="button"
@@ -357,7 +445,8 @@ fn CatalogRow(product: Product) -> impl IntoView {
     let done = RwSignal::new(false);
     let name = product.name;
     let label = name.clone();
-    let category = RwSignal::new(product.category.to_string());
+    let original = product.category;
+    let category = RwSignal::new(original.to_string());
     let invalid = RwSignal::new(false);
 
     let send = move || {
@@ -368,6 +457,7 @@ fn CatalogRow(product: Product) -> impl IntoView {
         invalid.set(false);
         done.set(true);
         ctx.mutate(put_back(id, name.clone(), cat));
+        ctx.offer_undo(format!("In lista: {name}"), UndoAction::Unlist(id, original), done);
     };
     let submit = move |ev: SubmitEvent| {
         ev.prevent_default();
@@ -376,9 +466,7 @@ fn CatalogRow(product: Product) -> impl IntoView {
 
     view! {
         <form class="input-group input-group-sm row-item" class:d-none=done on:submit=submit>
-            <button class="form-control name row-btn" type="submit" title="Rimetti in lista">
-                {label}
-            </button>
+            <RowName id name=label title="Rimetti in lista"/>
             <span class="input-group-text tag">"C"</span>
             <CategoryInput value=category invalid/>
         </form>
@@ -395,10 +483,15 @@ fn ListRow(product: Product, group_break: bool) -> impl IntoView {
     let category = RwSignal::new(original.to_string());
     let invalid = RwSignal::new(false);
 
-    let take = move |ev: SubmitEvent| {
-        ev.prevent_default();
-        done.set(true);
-        ctx.mutate(take_product(id));
+    let name = product.name;
+    let take = {
+        let name = name.clone();
+        move |ev: SubmitEvent| {
+            ev.prevent_default();
+            done.set(true);
+            ctx.mutate(take_product(id));
+            ctx.offer_undo(format!("Preso: {name}"), UndoAction::Restore(id), done);
+        }
     };
     let save = Callback::new(move |()| match parse_category(&category.get_untracked()) {
         Some(cat) => {
@@ -413,14 +506,7 @@ fn ListRow(product: Product, group_break: bool) -> impl IntoView {
     view! {
         {group_break.then(|| view! { <div class="group-gap"></div> })}
         <form class="input-group input-group-sm row-item" class:d-none=done on:submit=take>
-            <button
-                class="form-control fw-bold name row-btn"
-                type="submit"
-                title="Preso"
-                style:color=category_color(original)
-            >
-                {product.name}
-            </button>
+            <RowName id name title="Preso" bold=true color=category_color(original)/>
             <CategoryInput value=category invalid on_commit=Some(save)/>
         </form>
     }
@@ -445,10 +531,12 @@ fn RemovedRow(removed: Removed) -> impl IntoView {
     let ctx = ctx();
     let id = removed.product.id;
     let done = RwSignal::new(false);
+    let name = removed.product.name.clone();
     let submit = move |ev: SubmitEvent| {
         ev.prevent_default();
         done.set(true);
         ctx.mutate(restore_product(id));
+        ctx.offer_undo(format!("Di nuovo in lista: {name}"), UndoAction::Take(id), done);
     };
     view! {
         <form class="input-group input-group-sm row-item removed" class:d-none=done on:submit=submit>
@@ -458,6 +546,174 @@ fn RemovedRow(removed: Removed) -> impl IntoView {
             {(!removed.when.is_empty())
                 .then(|| view! { <span class="input-group-text when">{removed.when}</span> })}
         </form>
+    }
+}
+
+/// Name of the product in a row: a button that submits the row's form (the tap),
+/// and, after a long press, a text field to rename the product (Enter or ✓
+/// saves, Esc or ✕ cancels). Scrolling cancels the long press.
+#[component]
+fn RowName(
+    id: i64,
+    name: String,
+    title: &'static str,
+    /// Second line in small type ("Da ricomprare": how often, when).
+    #[prop(optional)]
+    detail: Option<String>,
+    #[prop(optional)] bold: bool,
+    #[prop(optional)] color: Option<&'static str>,
+) -> impl IntoView {
+    let ctx = ctx();
+    let editing = RwSignal::new(false);
+    let draft = RwSignal::new(name.clone());
+    let press = LongPress::new({
+        let name = name.clone();
+        move || {
+            draft.set(name.clone());
+            editing.set(true);
+        }
+    });
+    let save = {
+        let name = name.clone();
+        move || {
+            editing.set(false);
+            let new = draft.get_untracked();
+            if !new.trim().is_empty() && new.trim() != name {
+                ctx.mutate(rename_product(id, new));
+            }
+        }
+    };
+    let input = NodeRef::<leptos::html::Input>::new();
+    // the cursor goes where the finger is lifted: that is where one edits on a phone
+    Effect::new(move |_| {
+        if let Some(el) = input.get() {
+            let _ = el.focus();
+        }
+    });
+
+    view! {
+        <Show
+            when=move || editing.get()
+            fallback=move || {
+                let detail = detail.clone();
+                view! {
+                    <button
+                        class="form-control name row-btn"
+                        class:fw-bold=bold
+                        type="submit"
+                        title=title
+                        style:color=color
+                        on:pointerdown=move |ev| press.down(&ev)
+                        on:pointermove=move |ev| press.moved(&ev)
+                        on:pointerup=move |_| press.cancel()
+                        on:pointercancel=move |_| press.cancel()
+                        on:pointerleave=move |_| press.cancel()
+                        on:contextmenu=move |ev: MouseEvent| ev.prevent_default()
+                        on:click=move |ev| press.click(&ev)
+                    >
+                        {name.clone()}
+                        {detail.map(|d| view! { <small class="freq">{d}</small> })}
+                    </button>
+                }
+            }
+        >
+            <input
+                node_ref=input
+                class="form-control name-edit"
+                type="text"
+                aria-label="Nuovo nome"
+                prop:value=draft
+                on:input=move |ev| draft.set(event_target_value(&ev))
+                on:keydown={
+                    let save = save.clone();
+                    move |ev: KeyboardEvent| match ev.key().as_str() {
+                        "Enter" => {
+                            ev.prevent_default(); // not the form: that would "take" the product
+                            save();
+                        }
+                        "Escape" => editing.set(false),
+                        _ => {}
+                    }
+                }
+            />
+            <button class="btn btn-success btn-icon" type="button" title="Salva" on:click={
+                let save = save.clone();
+                move |_| save()
+            }>
+                <IconCheck/>
+            </button>
+            <button
+                class="btn btn-outline-secondary btn-icon"
+                type="button"
+                title="Annulla"
+                on:click=move |_| editing.set(false)
+            >
+                <IconClose/>
+            </button>
+        </Show>
+    }
+}
+
+/// Long press detection on a row: [`LONG_PRESS`] without lifting the finger or
+/// moving it (moving = scrolling). The click that follows is then not a tap.
+#[derive(Clone, Copy)]
+struct LongPress {
+    on_long: Callback<()>,
+    timer: StoredValue<Option<TimeoutHandle>>,
+    start: StoredValue<(i32, i32)>,
+    fired: StoredValue<bool>,
+}
+
+impl LongPress {
+    /// How far the finger can move before it is a scroll, in CSS pixels.
+    const SLOP: i32 = 10;
+
+    fn new(on_long: impl Fn() + Send + Sync + 'static) -> Self {
+        Self {
+            on_long: Callback::new(move |()| on_long()),
+            timer: StoredValue::new(None),
+            start: StoredValue::new((0, 0)),
+            fired: StoredValue::new(false),
+        }
+    }
+
+    fn down(self, ev: &PointerEvent) {
+        if ev.button() != 0 {
+            return; // right or middle mouse button
+        }
+        self.cancel();
+        self.fired.set_value(false);
+        self.start.set_value((ev.client_x(), ev.client_y()));
+        let handle = set_timeout_with_handle(
+            move || {
+                self.timer.set_value(None);
+                self.fired.set_value(true);
+                self.on_long.run(());
+            },
+            LONG_PRESS,
+        );
+        self.timer.set_value(handle.ok());
+    }
+
+    fn moved(self, ev: &PointerEvent) {
+        let (x, y) = self.start.get_value();
+        if (ev.client_x() - x).abs() > Self::SLOP || (ev.client_y() - y).abs() > Self::SLOP {
+            self.cancel();
+        }
+    }
+
+    fn cancel(self) {
+        if let Some(handle) = self.timer.try_update_value(Option::take).flatten() {
+            handle.clear();
+        }
+    }
+
+    /// After a long press, the click is not a tap: it must not submit the row.
+    fn click(self, ev: &MouseEvent) {
+        if self.fired.get_value() {
+            self.fired.set_value(false);
+            ev.prevent_default();
+        }
     }
 }
 

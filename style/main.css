@@ -48,6 +48,19 @@ body {
 	cursor: pointer;
 }
 
+/* Long press on a row renames the product: no text selection, no iOS menu */
+.row-item > .row-btn {
+	-webkit-user-select: none;
+	user-select: none;
+	-webkit-touch-callout: none;
+}
+
+.row-item > .name-edit {
+	min-height: 0;
+	padding: 0.15rem 0.4rem;
+	line-height: 21px;
+}
+
 .row-item > .row-btn.name:active {
 	background-color: var(--bs-gray-400);
 }
@@ -146,4 +159,37 @@ body {
 
 .autocomplete-menu .active .hint {
 	color: inherit;
+}
+
+/* "Preso: Latte · Annulla", at the bottom after tapping a row */
+.undo-notice {
+	position: fixed;
+	left: 50%;
+	bottom: calc(16px + env(safe-area-inset-bottom));
+	transform: translateX(-50%);
+	z-index: 1050;
+	display: flex;
+	align-items: center;
+	gap: 0.75rem;
+	max-width: calc(100% - 32px);
+	padding: 0.5rem 0.5rem 0.5rem 1rem;
+	border-radius: 0.5rem;
+	background-color: var(--bs-gray-900);
+	color: var(--bs-white);
+	box-shadow: 0 4px 16px rgba(0, 0, 0, 0.3);
+}
+
+.undo-notice .undo-text {
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.undo-notice .undo-btn {
+	padding: 0.25rem 0.5rem;
+	color: #75b798;
+	font-weight: 600;
+	text-decoration: none;
+	text-transform: uppercase;
+	white-space: nowrap;
 }
