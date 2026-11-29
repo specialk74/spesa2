@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <!-- SpesaApp: shopping cart. Full-bleed background, drawing inside the
+       central 80% so that it also works as a "maskable" icon (Android). -->
+  <rect width="512" height="512" fill="#212529"/>
+  <path d="M112 152h46l40 178h178l34-134H174" fill="none" stroke="#fff"
+        stroke-width="30" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M226 246h120" stroke="#198754" stroke-width="26" stroke-linecap="round"/>
+  <circle cx="222" cy="386" r="26" fill="#fff"/>
+  <circle cx="350" cy="386" r="26" fill="#fff"/>
+</svg>

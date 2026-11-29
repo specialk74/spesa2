@@ -91,6 +91,8 @@ output-name = "spesa"
 bin-target = "spesa"
 site-root = "target/site"
 site-pkg-dir = "pkg"
+# copied as is into site-root: manifest and icons for "Add to Home screen"
+assets-dir = "public"
 style-file = "style/main.css"
 site-addr = "0.0.0.0:9080"
 reload-port = 9081
