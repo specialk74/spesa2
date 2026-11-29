@@ -135,6 +135,11 @@ body {
 
 /* Space between category groups on the shopping list */
 .group-gap {
+	height: 0;
+	transition: height 200ms ease-in-out;
+}
+
+.group-gap.open {
 	height: 10px;
 }
 
@@ -311,6 +316,10 @@ body {
 
 /* "Riduci movimento" on the phone: no motion, only the final message, fading */
 @media (prefers-reduced-motion: reduce) {
+	.group-gap {
+		transition: none;
+	}
+
 	.row-item.leaving {
 		animation-name: row-fade;
 	}

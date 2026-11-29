@@ -76,7 +76,9 @@ pub fn open(path: &Path) -> rusqlite::Result<Connection> {
 /// Selects `<dir>/database.db` as the server database, creating missing tables.
 pub fn init(dir: &Path) -> anyhow::Result<()> {
     let path = db_path(dir);
-    ensure_schema(&open(&path)?)?;
+    let conn = open(&path)?;
+    use_wal(&conn)?;
+    ensure_schema(&conn)?;
     DB_PATH
         .set(path)
         .map_err(|_| anyhow::anyhow!("database already initialized"))
@@ -84,6 +86,25 @@ pub fn init(dir: &Path) -> anyhow::Result<()> {
 
 /// Creates missing tables and upgrades databases created by the Python app
 /// (adds `history.taken_at` and its trigger). Never deletes data.
+/// Switches the database to WAL (write-ahead log), once: the setting is stored in
+/// the file, so it holds for every program using it (Python app, `sqlite3`).
+///
+/// With the default rollback journal a commit makes several `fsync`s and, while it
+/// writes, nobody can read: on the Pi's SD card that sometimes lasted seconds and
+/// the app said "database is locked". With WAL readers and the writer do not block
+/// each other and a commit makes one `fsync` (`synchronous` stays FULL: a confirmed
+/// change survives a power cut). WAL adds `database.db-wal` and `-shm` next to the
+/// database: a copy must be made with `sqlite3 .backup` (as tools/backup-db.sh
+/// does), not by copying `database.db` alone.
+pub fn use_wal(conn: &Connection) -> rusqlite::Result<()> {
+    let mode: String = conn.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
+    if !mode.eq_ignore_ascii_case("wal") {
+        // e.g. a file system that cannot share memory: rollback journal, as before
+        eprintln!("database: WAL not available, journal mode {mode}");
+    }
+    Ok(())
+}
+
 pub fn ensure_schema(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(ENSURE_TABLES)?;
     let has_taken_at = conn
@@ -632,6 +653,24 @@ mod tests {
         unpostpone(&conn, id).unwrap();
         let left: i64 = conn.query_row("SELECT COUNT(*) FROM postponed", [], |r| r.get(0)).unwrap();
         assert_eq!(left, 0);
+    }
+
+    #[test]
+    fn database_in_wal_mode() {
+        let dir = std::env::temp_dir().join(format!("spesa-wal-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = db_path(&dir);
+        let conn = open(&path).unwrap();
+        use_wal(&conn).unwrap();
+        ensure_schema(&conn).unwrap();
+        add_product(&conn, "Pane", 35).unwrap();
+        // the setting is in the file: a new connection finds it, and sees the data
+        let other = open(&path).unwrap();
+        let mode: String = other.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap();
+        assert_eq!(mode, "wal");
+        assert_eq!(count_on_list(&other).unwrap(), 1);
+        drop((conn, other));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

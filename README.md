@@ -24,6 +24,11 @@ Niente jQuery né JavaScript scritto a mano; da fuori arriva solo il CSS di Boot
 | `style/main.css`         | stile (unico file, sopra Bootstrap) |
 
 Il database è lo stesso della versione Python: il `database.db` esistente funziona così com'è.
+All'avvio il server lo porta in modalità WAL (`db::use_wal`): letture e scritture non si bloccano
+più a vicenda e ogni salvataggio fa una sola scrittura sincronizzata, importante sulla scheda SD
+del Raspberry Pi. Accanto a `database.db` compaiono `database.db-wal` e `database.db-shm`: per
+copiarlo si usa `sqlite3 database.db ".backup copia.db"` (come fa `tools/backup-db.sh`), non
+`cp` del solo `database.db`. L'app Python e `sqlite3` funzionano anche così.
 
 ## Requisiti
 

@@ -16,7 +16,7 @@ use crate::api::{
 };
 use crate::model::{
     Product, Removed, State, Suggested, category_color, category_label, describe_ago,
-    describe_every, parse_category, suggest_categories, suggest_products, with_group_breaks,
+    describe_every, parse_category, starts_group, suggest_categories, suggest_products,
 };
 
 /// Shown in the navbar: `SPESA_VERSION` set at build time by tools/version.sh
@@ -462,8 +462,9 @@ fn SuggestedRow(suggested: Suggested) -> impl IntoView {
 #[component]
 fn ListPage() -> impl IntoView {
     let ctx = ctx();
-    // the list, plus the rows still leaving, where they were (same order as the server)
-    let rows = move || {
+    // the list, plus the rows still leaving, where they were (same order as the server);
+    // derived (not a memo): it is read inside the <Transition/>, by the rows too
+    let rows = Signal::derive(move || {
         let mut list = ctx.loaded().list;
         for p in ctx.leaving.get() {
             if !list.iter().any(|q| q.id == p.id) {
@@ -471,8 +472,8 @@ fn ListPage() -> impl IntoView {
             }
         }
         list.sort_by(|a, b| (a.category, &a.name).cmp(&(b.category, &b.name)));
-        with_group_breaks(list)
-    };
+        list
+    });
     // the list became empty right after taking a product here: celebrate once
     // the last row is gone (not when it is emptied elsewhere, or found empty)
     Effect::new(move |_| {
@@ -495,10 +496,12 @@ fn ListPage() -> impl IntoView {
         <NewProductForm/>
         <hr/>
         <Transition fallback=loading>
+            // keyed by the product only: when other rows come or go, a row is kept
+            // (with a rename in progress) and only its group gap changes
             <For
-                each=rows
-                key=|row| row.clone()
-                children=|(p, group_break)| view! { <ListRow product=p group_break/> }
+                each=move || rows.get()
+                key=|p| p.clone()
+                children=move |p| view! { <ListRow product=p list=rows/> }
             />
             <RemovedSection/>
         </Transition>
@@ -648,7 +651,7 @@ fn CatalogRow(product: Product) -> impl IntoView {
 
 /// A product on the shopping list: tap the row when taken, Enter on the category saves it.
 #[component]
-fn ListRow(product: Product, group_break: bool) -> impl IntoView {
+fn ListRow(product: Product, list: Signal<Vec<Product>>) -> impl IntoView {
     let ctx = ctx();
     let id = product.id;
     let original = product.category;
@@ -696,7 +699,8 @@ fn ListRow(product: Product, group_break: bool) -> impl IntoView {
     });
 
     view! {
-        {group_break.then(|| view! { <div class="group-gap"></div> })}
+        // space before a new category group: it opens and closes smoothly
+        <div class="group-gap" class:open=move || list.with(|l| starts_group(l, id))></div>
         <form
             node_ref=form
             class="input-group input-group-sm row-item"

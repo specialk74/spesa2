@@ -204,17 +204,13 @@ pub fn suggest_categories(query: &str) -> Vec<(i64, &'static str)> {
         .collect()
 }
 
-/// Pairs each product with a flag telling whether it starts a new category group.
-pub fn with_group_breaks(list: Vec<Product>) -> Vec<(Product, bool)> {
-    let mut previous = None;
-    list.into_iter()
-        .map(|p| {
-            let group = group_of(p.category);
-            let brk = previous.is_some_and(|g| g != group);
-            previous = Some(group);
-            (p, brk)
-        })
-        .collect()
+/// Whether product `id` starts a new category group in `list` (ordered by
+/// category): its group differs from the one of the product before it.
+pub fn starts_group(list: &[Product], id: i64) -> bool {
+    match list.iter().position(|p| p.id == id) {
+        Some(i) if i > 0 => group_of(list[i - 1].category) != group_of(list[i].category),
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -248,8 +244,9 @@ mod tests {
     #[test]
     fn group_breaks() {
         let list = vec![product(1, "a", 66), product(2, "b", 67), product(3, "c", 70)];
-        let flags: Vec<_> = with_group_breaks(list).into_iter().map(|(_, b)| b).collect();
+        let flags: Vec<_> = list.iter().map(|p| starts_group(&list, p.id)).collect();
         assert_eq!(flags, vec![false, false, true]);
+        assert!(!starts_group(&list, 99)); // not in the list
     }
 
     #[test]
