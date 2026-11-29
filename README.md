@@ -198,19 +198,34 @@ Sostituisci `<utente>@<host>` e le cartelle con quelli del tuo Pi.
 
 ### In breve: `tools/deploy-rpi.sh`
 
-Lo script fa tutti i passi descritti sotto: compila, fa il backup sul Pi, copia, sostituisce,
-riavvia e verifica. Se la verifica fallisce, stampa i comandi per tornare indietro.
+Lo script fa tutti i passi descritti sotto: prende la versione da installare, fa il backup sul
+Pi, copia, sostituisce, riavvia e verifica. Se la verifica fallisce, stampa i comandi per
+tornare indietro.
 
 ```sh
 cp deploy.env.example deploy.env     # una volta sola: indirizzo del Pi, servizi, porte
-tools/deploy-rpi.sh                  # server + frontend, con riavvio
+tools/deploy-rpi.sh                  # l'ultima release di GitHub (vedi "Versioni e pipeline")
+tools/deploy-rpi.sh --release 0.5.1  # una release precisa, anche per tornare indietro
+tools/deploy-rpi.sh --local          # compila sul Mac (anche modifiche non committate)
 tools/deploy-rpi.sh --css            # solo il frontend (es. style/main.css), senza riavvio
 ```
 
-`deploy.env` è escluso da git. Serve l'accesso ssh con chiave e `sudo` senza password per
-`systemctl` sul Pi.
+- **Dalla release** (normale): scarica il pacchetto creato dalla pipeline, ne controlla il
+  `.sha256` e installa esattamente quello che la pipeline ha compilato e testato. Non compila
+  niente: dura una decina di secondi. Senza `--release`, l'ultima release deve essere il tuo
+  ultimo commit: se non lo è (push non fatto, pipeline ancora in corso) lo script si ferma
+  invece di installare una versione più vecchia.
+- **`--local`**: compila sul Mac come descritto sotto, con la stessa numerazione
+  (`tools/version.sh`); servono gli strumenti della sezione seguente.
+- **`--css`**: copia solo `site` (che contiene anche il WASM), quindi solo se sul Pi gira già la
+  stessa versione: altrimenti lo script si ferma, perché pagina e WASM di versioni diverse
+  bloccano la pagina.
 
-### Cosa serve sul Mac
+`deploy.env` è escluso da git. Serve l'accesso ssh con chiave e `sudo` senza password per
+`systemctl` sul Pi. Il repository GitHub delle release è preso dal remote `origin` (o da
+`GITHUB_REPO` in `deploy.env`).
+
+### Cosa serve sul Mac (solo con `--local`)
 
 ```sh
 rustup target add armv7-unknown-linux-musleabihf

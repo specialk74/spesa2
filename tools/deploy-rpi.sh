@@ -1,11 +1,15 @@
 #!/usr/bin/env bash
-# Deploy di SpesaApp sul Raspberry Pi: compila, fa il backup, copia, sostituisce,
-# riavvia e verifica. La procedura è descritta in README.md ("Deploy sul Raspberry Pi").
+# Deploy di SpesaApp sul Raspberry Pi: prende la versione (release di GitHub o
+# compilazione sul Mac), fa il backup, copia, sostituisce, riavvia e verifica.
+# La procedura è descritta in README.md ("Deploy sul Raspberry Pi").
 #
-# Uso: tools/deploy-rpi.sh [--css] [--no-build]
-#   (nessuna opzione)  server `spesa` + frontend `site`, poi riavvio dei servizi
+# Uso: tools/deploy-rpi.sh [--release VERSIONE | --local [--no-build]] [--css]
+#   (nessuna opzione)  l'ultima release di GitHub (creata dalla pipeline a ogni push su
+#                      main): deve essere quella del tuo ultimo commit
+#   --release 0.5.1    quella release (anche per tornare a una versione precedente)
+#   --local            compila sul Mac, come prima della pipeline (anche modifiche non committate)
+#   --no-build         con --local: usa quello che è già compilato in target/
 #   --css              solo il frontend `site` (es. modifiche a style/main.css): niente riavvio
-#   --no-build         usa quello che è già compilato in target/
 #
 # Configurazione: deploy.env nella cartella del progetto (escluso da git),
 # vedi deploy.env.example.
@@ -14,17 +18,28 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-usage() { sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+usage() { sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
 
-CSS_ONLY=0 BUILD=1
-for arg in "$@"; do
-    case "$arg" in
+CSS_ONLY=0 BUILD=1 LOCAL=0 RELEASE=""
+while [[ $# -gt 0 ]]; do
+    case "$1" in
         --css) CSS_ONLY=1 ;;
+        --local) LOCAL=1 ;;
         --no-build) BUILD=0 ;;
+        --release)
+            [[ $# -ge 2 ]] || { echo "--release vuole una versione, es. --release 0.5.1" >&2; exit 1; }
+            RELEASE=${2#v}; shift ;;
         -h|--help) usage ;;
-        *) echo "Opzione sconosciuta: $arg" >&2; usage 1 ;;
+        *) echo "Opzione sconosciuta: $1" >&2; usage 1 ;;
     esac
+    shift
 done
+if [[ $LOCAL == 1 && -n $RELEASE ]]; then
+    echo "--local e --release non vanno insieme" >&2; exit 1
+fi
+if [[ $LOCAL == 0 && $BUILD == 0 ]]; then
+    echo "--no-build vale solo con --local" >&2; exit 1
+fi
 
 [[ -f deploy.env ]] || { echo "Manca deploy.env: copia deploy.env.example e completalo" >&2; exit 1; }
 # shellcheck source=/dev/null
@@ -32,12 +47,10 @@ source deploy.env
 : "${PI_HOST:?manca in deploy.env}" "${PI_SERVICES:?manca in deploy.env}" "${PI_PORTS:?manca in deploy.env}"
 PI_DIR=${PI_DIR:-spesa-rs}
 BUILDER=${BUILDER:-zigbuild}
+# owner/repo on GitHub, for the releases: from deploy.env or from the `origin` remote
+GITHUB_REPO=${GITHUB_REPO:-$(git remote get-url origin | sed -E 's#^.*github\.com[:/]##; s#\.git$##')}
 
 TARGET=armv7-unknown-linux-musleabihf
-BIN_DIR=target/$TARGET/release
-# same version as GitHub Actions (see tools/version.sh), shown in the navbar
-VERSION=$(tools/version.sh)
-export SPESA_VERSION=$VERSION
 STAMP=$(date +%Y%m%d-%H%M%S)
 
 step() { printf '\n\033[1m==> %s\033[0m\n' "$*"; }
@@ -47,30 +60,82 @@ remote() {
     ssh -o BatchMode=yes "$PI_HOST" "bash -s -- $(printf '%q ' "$@")" 2> >(grep -v '^\*\*' >&2)
 }
 
-if [[ -n $(git status --porcelain) ]]; then
-    echo "Attenzione: ci sono modifiche non committate, vanno sul Pi così come sono."
+# --- 1. La versione da installare ---------------------------------------------
+# What goes on the Pi: the server binary, the frontend and the backup script.
+if [[ $LOCAL == 1 ]]; then
+    # same version as GitHub Actions (see tools/version.sh), shown in the navbar
+    VERSION=$(tools/version.sh)
+    export SPESA_VERSION=$VERSION
+    SPESA_BIN=target/$TARGET/release/spesa
+    SITE=target/site
+    BACKUP_SH=tools/backup-db.sh
+    if [[ -n $(git status --porcelain) ]]; then
+        echo "Attenzione: ci sono modifiche non committate, vanno sul Pi così come sono."
+    fi
+    if [[ $BUILD == 1 ]]; then
+        step "Compilo il frontend (cargo leptos build --release), versione $VERSION"
+        cargo leptos build --release
+        if [[ $CSS_ONLY == 0 ]]; then
+            step "Compilo per il Pi ($BUILDER, $TARGET)"
+            case "$BUILDER" in
+                zigbuild) cargo zigbuild --release --features ssr --bins --target "$TARGET" ;;
+                cross) cross build --release --features ssr --bins --target "$TARGET" ;;
+                *) echo "BUILDER sconosciuto: $BUILDER (zigbuild o cross)" >&2; exit 1 ;;
+            esac
+        fi
+    fi
+else
+    api=https://api.github.com/repos/$GITHUB_REPO/releases
+    if [[ -n $RELEASE ]]; then
+        info=$(curl -fsS "$api/tags/v$RELEASE") || { echo "Release v$RELEASE non trovata su $GITHUB_REPO" >&2; exit 1; }
+    else
+        info=$(curl -fsS "$api/latest") || { echo "Nessuna release su $GITHUB_REPO" >&2; exit 1; }
+    fi
+    VERSION=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["tag_name"].lstrip("v"))' <<<"$info")
+    commit=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["target_commitish"])' <<<"$info")
+    head=$(git rev-parse HEAD)
+    # without --release, the latest release must be the last commit: otherwise it was
+    # not pushed yet, or the pipeline is still running, and an older version would go
+    if [[ -z $RELEASE && $commit != "$head" ]]; then
+        echo "L'ultima release (v$VERSION, commit ${commit:0:7}) non è il tuo ultimo commit (${head:0:7})." >&2
+        echo "Hai fatto push? La pipeline ha finito? https://github.com/$GITHUB_REPO/actions" >&2
+        echo "Per installare comunque v$VERSION: --release $VERSION; per compilare sul Mac: --local" >&2
+        exit 1
+    fi
+    pkg=spesa-$VERSION-$TARGET
+    work=$(mktemp -d)
+    trap 'rm -rf "$work"' EXIT
+    step "Scarico la release v$VERSION (commit ${commit:0:7}) da GitHub"
+    for f in "$pkg.tar.gz" "$pkg.tar.gz.sha256"; do
+        curl -fsSL -o "$work/$f" "https://github.com/$GITHUB_REPO/releases/download/v$VERSION/$f"
+    done
+    (cd "$work" && shasum -a 256 -c "$pkg.tar.gz.sha256" >/dev/null) \
+        || { echo "Checksum del pacchetto sbagliato: non lo installo" >&2; exit 1; }
+    tar -C "$work" -xzf "$work/$pkg.tar.gz"
+    echo "  $pkg.tar.gz: checksum ok"
+    SPESA_BIN=$work/$pkg/spesa
+    SITE=$work/$pkg/site
+    BACKUP_SH=$work/$pkg/tools/backup-db.sh
 fi
 
-# --- 1. Compilazione ----------------------------------------------------------
-if [[ $BUILD == 1 ]]; then
-    step "Compilo il frontend (cargo leptos build --release)"
-    cargo leptos build --release
-    if [[ $CSS_ONLY == 0 ]]; then
-        step "Compilo per il Pi ($BUILDER, $TARGET)"
-        case "$BUILDER" in
-            zigbuild) cargo zigbuild --release --features ssr --bins --target "$TARGET" ;;
-            cross) cross build --release --features ssr --bins --target "$TARGET" ;;
-            *) echo "BUILDER sconosciuto: $BUILDER (zigbuild o cross)" >&2; exit 1 ;;
-        esac
+[[ -f $SITE/pkg/spesa.wasm ]] || { echo "Manca $SITE/pkg/spesa.wasm" >&2; exit 1; }
+[[ -f $BACKUP_SH ]] || { echo "Manca $BACKUP_SH" >&2; exit 1; }
+if [[ $CSS_ONLY == 0 ]]; then
+    [[ -f $SPESA_BIN ]] || { echo "Manca $SPESA_BIN" >&2; exit 1; }
+    if ! grep -aqF "$VERSION" "$SPESA_BIN"; then
+        echo "$SPESA_BIN non contiene la versione $VERSION: è vecchio? (togli --no-build)" >&2; exit 1
     fi
 fi
 
-[[ -f target/site/pkg/spesa.wasm ]] || { echo "Manca target/site/pkg/spesa.wasm" >&2; exit 1; }
-if [[ $CSS_ONLY == 0 ]]; then
-    [[ -f $BIN_DIR/spesa ]] || { echo "Manca $BIN_DIR/spesa" >&2; exit 1; }
-    # without LEPTOS_OUTPUT_NAME (see .cargo/config.toml) the pages would ask for spesa_bg.wasm
-    if ! grep -aqF "$VERSION" "$BIN_DIR/spesa"; then
-        echo "$BIN_DIR/spesa non contiene la versione $VERSION: è vecchio? (togli --no-build)" >&2; exit 1
+# --css replaces only `site`, WASM included: it must match the server already on
+# the Pi (the page and the WASM must be the same version, or the page locks up)
+if [[ $CSS_ONLY == 1 ]]; then
+    port=${PI_PORTS%% *}
+    running=$(remote "$port" <<<'curl -s "http://127.0.0.1:$1/spesa" | sed -n "s/.*SpesaApp - v <!>\([^<]*\)<.*/\1/p" | head -1')
+    if [[ $running != "$VERSION" ]]; then
+        echo "Sul Pi gira la versione ${running:-?}, il frontend da installare è la $VERSION:" >&2
+        echo "con --css devono essere uguali. Fai il deploy completo (senza --css)." >&2
+        exit 1
     fi
 fi
 
@@ -79,7 +144,7 @@ fi
 # lo copia su Google Drive. rclone si installa solo se manca: la configurazione
 # di Google Drive (rclone config) resta da fare a mano, vedi README.
 step "Script di backup dei database e rclone ($PI_DIR/bin)"
-scp -q -o BatchMode=yes tools/backup-db.sh "$PI_HOST:$PI_DIR/backup-db.sh.new"
+scp -q -o BatchMode=yes "$BACKUP_SH" "$PI_HOST:$PI_DIR/backup-db.sh.new"
 remote "$PI_DIR" <<'EOF'
 set -euo pipefail
 cd "$1"; chmod 755 backup-db.sh.new && mv backup-db.sh.new backup-db.sh
@@ -120,8 +185,8 @@ EOF
 
 # --- 3. Copia con nomi temporanei ---------------------------------------------
 step "Copio i file nuovi (*.new)"
-scp -q -o BatchMode=yes -r target/site "$PI_HOST:$PI_DIR/site.new"
-[[ $CSS_ONLY == 1 ]] || scp -q -o BatchMode=yes "$BIN_DIR/spesa" "$PI_HOST:$PI_DIR/spesa.new"
+scp -q -o BatchMode=yes -r "$SITE" "$PI_HOST:$PI_DIR/site.new"
+[[ $CSS_ONLY == 1 ]] || scp -q -o BatchMode=yes "$SPESA_BIN" "$PI_HOST:$PI_DIR/spesa.new"
 
 # --- 4. Sostituzione e riavvio ------------------------------------------------
 step "Sostituisco i file$([[ $CSS_ONLY == 1 ]] && echo '' || echo " e riavvio: $PI_SERVICES")"
@@ -140,7 +205,7 @@ EOF
 
 # --- 5. Verifica --------------------------------------------------------------
 step "Verifico"
-CSS_MD5=$(md5 -q target/site/pkg/spesa.css 2>/dev/null || md5sum target/site/pkg/spesa.css | cut -d' ' -f1)
+CSS_MD5=$(md5 -q "$SITE/pkg/spesa.css" 2>/dev/null || md5sum "$SITE/pkg/spesa.css" | cut -d' ' -f1)
 if remote "$PI_SERVICES" "$PI_PORTS" "$VERSION" "$CSS_MD5" <<'EOF'
 ok=1
 fail() { echo "  ERRORE: $*"; ok=0; }
