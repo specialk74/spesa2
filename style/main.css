@@ -193,3 +193,149 @@ body {
 	text-transform: uppercase;
 	white-space: nowrap;
 }
+
+/* ------------------------------------------------------------------------
+   Visual effects (src/app.rs, Effects): only decoration, above everything */
+
+.fx-layer {
+	position: fixed;
+	inset: 0;
+	z-index: 1060;
+	pointer-events: none;
+	overflow: hidden;
+}
+
+/* A product taken on /spesa2: the row turns green, is crossed out, flies away */
+.fx-taken {
+	position: fixed;
+	display: flex;
+	align-items: center;
+	gap: 0.4rem;
+	padding: 0 0.6rem;
+	border-radius: 0.25rem;
+	background-color: #d1e7dd;
+	box-shadow: 0 2px 8px rgba(25, 135, 84, 0.35);
+	font-weight: bold;
+	line-height: 21px;
+	white-space: nowrap;
+	overflow: hidden;
+	animation: fx-fly 800ms ease-in forwards;
+}
+
+.fx-taken .fx-check {
+	color: #198754;
+	font-size: 1.2em;
+	animation: fx-pop 300ms cubic-bezier(0.2, 1.6, 0.4, 1) both;
+}
+
+.fx-taken .fx-name {
+	position: relative;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+
+/* the line crossing out the name, drawn from left to right */
+.fx-taken .fx-name::after {
+	content: "";
+	position: absolute;
+	left: 0;
+	right: 0;
+	top: 50%;
+	height: 2px;
+	background: currentColor;
+	transform-origin: left;
+	animation: fx-strike 250ms 100ms ease-out both;
+}
+
+@keyframes fx-fly {
+	0%, 40% { transform: none; opacity: 1; }
+	100% { transform: translateX(110%) rotate(4deg); opacity: 0; }
+}
+
+@keyframes fx-pop {
+	from { transform: scale(0); }
+	to { transform: scale(1); }
+}
+
+@keyframes fx-strike {
+	from { transform: scaleX(0); }
+	to { transform: scaleX(1); }
+}
+
+/* confetti bursting from the row: --a direction, --d distance */
+.fx-burst {
+	position: fixed;
+	width: 0;
+	height: 0;
+}
+
+.fx-burst span {
+	position: absolute;
+	left: -4px;
+	top: -4px;
+	width: 8px;
+	height: 8px;
+	border-radius: 2px;
+	animation: fx-burst 650ms ease-out forwards;
+}
+
+@keyframes fx-burst {
+	from { transform: rotate(var(--a)) translateY(0) scale(1); opacity: 1; }
+	to { transform: rotate(var(--a)) translateY(calc(-1 * var(--d))) scale(0.3); opacity: 0; }
+}
+
+/* The last product taken: confetti everywhere and "Spesa finita!" */
+.fx-confetti {
+	position: fixed;
+	top: -16px;
+	width: 9px;
+	height: 14px;
+	border-radius: 2px;
+	animation: fx-fall var(--t) var(--w) ease-in forwards;
+}
+
+@keyframes fx-fall {
+	from { transform: translateY(0) rotate(0); opacity: 1; }
+	85% { opacity: 1; }
+	to { transform: translateY(105vh) rotate(calc(var(--r) + 540deg)); opacity: 0; }
+}
+
+.fx-done {
+	position: fixed;
+	left: 50%;
+	top: 38%;
+	padding: 0.8rem 1.4rem;
+	border-radius: 1rem;
+	background: rgba(33, 37, 41, 0.92);
+	color: #fff;
+	font-size: 1.6rem;
+	font-weight: bold;
+	white-space: nowrap;
+	transform: translate(-50%, -50%);
+	animation: fx-done 3s ease-out forwards;
+}
+
+@keyframes fx-done {
+	0% { transform: translate(-50%, -50%) scale(0.3); opacity: 0; }
+	12% { transform: translate(-50%, -50%) scale(1.08); opacity: 1; }
+	20%, 80% { transform: translate(-50%, -50%) scale(1); opacity: 1; }
+	100% { transform: translate(-50%, -50%) scale(1); opacity: 0; }
+}
+
+/* "Riduci movimento" on the phone: no motion, only the final message, fading */
+@media (prefers-reduced-motion: reduce) {
+	.fx-taken,
+	.fx-burst,
+	.fx-confetti {
+		display: none;
+	}
+
+	.fx-done {
+		animation-name: fx-fade;
+	}
+
+	@keyframes fx-fade {
+		0%, 80% { opacity: 1; }
+		100% { opacity: 0; }
+	}
+}

@@ -61,6 +61,9 @@ cargo leptos build --release
 - **toccare una riga** fa l'azione della riga (preso, rimetti in lista...); in basso compare per
   5 secondi un avviso come **"Preso: Latte · Annulla"** per annullarla (anche "non ora" e
   "rimetti in lista": conteggio degli acquisti e categoria tornano come prima)
+- su `/spesa2`, il prodotto preso diventa verde, viene barrato e vola via tra i coriandoli (con
+  una breve vibrazione sui telefoni Android); quando prendi l'ultimo, coriandoli su tutto lo
+  schermo e "Spesa finita! 🎉". Con "riduci movimento" attivo sul telefono resta solo la scritta
 - **tenere premuta una riga** (mezzo secondo) permette di rinominare il prodotto: Invio o ✓
   salva, Esc o ✕ annulla. Se il nome è già di un altro prodotto, compare un errore e non cambia
   niente. Scorrere la pagina non attiva la modifica

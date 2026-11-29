@@ -81,6 +81,60 @@ struct Ctx {
     error: RwSignal<Option<String>>,
     /// Last tap on a row that can be undone, shown at the bottom for [`UNDO_TIME`].
     undo: RwSignal<Option<Undo>>,
+    /// Visual effects playing above the page (see [`Effects`]).
+    fx: RwSignal<Vec<Fx>>,
+    /// A product was just taken: if the list becomes empty, it is celebrated.
+    just_taken: StoredValue<bool>,
+}
+
+/// A visual effect, drawn above the page by [`Effects`] and removed when it ends.
+#[derive(Clone)]
+struct Fx {
+    id: u64,
+    kind: FxKind,
+}
+
+#[derive(Clone)]
+enum FxKind {
+    /// A product taken on `/spesa2`: its row turns green, is crossed out and flies
+    /// away, with a burst of confetti. `rect` is where the row was on the screen.
+    Taken { name: String, color: &'static str, rect: Rect },
+    /// The last product was taken: confetti everywhere and "Spesa finita!".
+    ShoppingDone,
+}
+
+/// Position and size on the screen, in CSS pixels.
+#[derive(Clone, Copy)]
+struct Rect {
+    top: f64,
+    left: f64,
+    width: f64,
+    height: f64,
+}
+
+/// How long the effect of a taken product lasts.
+const FX_TAKEN: Duration = Duration::from_millis(800);
+/// How long the "Spesa finita!" celebration lasts.
+const FX_DONE: Duration = Duration::from_millis(3000);
+
+/// Where `form` is on the screen (in the browser; on the server there is no screen).
+#[cfg(feature = "hydrate")]
+fn screen_rect(form: NodeRef<leptos::html::Form>) -> Option<Rect> {
+    let r = form.get_untracked()?.get_bounding_client_rect();
+    Some(Rect { top: r.top(), left: r.left(), width: r.width(), height: r.height() })
+}
+
+#[cfg(not(feature = "hydrate"))]
+fn screen_rect(_form: NodeRef<leptos::html::Form>) -> Option<Rect> {
+    None
+}
+
+/// A short vibration, where the phone allows it (Android; not iPhone).
+fn buzz() {
+    #[cfg(feature = "hydrate")]
+    if let Some(window) = web_sys::window() {
+        let _ = window.navigator().vibrate_with_duration(25);
+    }
 }
 
 /// What the "Annulla" notice undoes.
@@ -128,6 +182,15 @@ impl Ctx {
         );
     }
 
+    /// Plays a visual effect for `duration`.
+    fn play(self, kind: FxKind, duration: Duration) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        self.fx.update(|fx| fx.push(Fx { id, kind }));
+        set_timeout(move || self.fx.update(|fx| fx.retain(|f| f.id != id)), duration);
+    }
+
     /// Undoes the tap of the notice.
     fn undo(self) {
         let Some(undo) = self.undo.get_untracked() else { return };
@@ -167,7 +230,14 @@ pub fn App() -> impl IntoView {
     provide_meta_context();
     let refresh = RwSignal::new(0u32);
     let state = Resource::new(move || refresh.get(), |_| get_state());
-    provide_context(Ctx { state, refresh, error: RwSignal::new(None), undo: RwSignal::new(None) });
+    provide_context(Ctx {
+        state,
+        refresh,
+        error: RwSignal::new(None),
+        undo: RwSignal::new(None),
+        fx: RwSignal::new(Vec::new()),
+        just_taken: StoredValue::new(false),
+    });
     // Effects run only in the browser: reload whenever the database changes.
     Effect::new(move |_| listen_db_changes(refresh));
 
@@ -181,6 +251,79 @@ pub fn App() -> impl IntoView {
             </Routes>
         </Router>
         <UndoNotice/>
+        <Effects/>
+    }
+}
+
+/// Layer above the page where the visual effects play. Only decoration: it does
+/// not take taps (`pointer-events: none`) and screen readers skip it.
+#[component]
+fn Effects() -> impl IntoView {
+    let ctx = ctx();
+    view! {
+        <div class="fx-layer" aria-hidden="true">
+            <For each=move || ctx.fx.get() key=|f| f.id children=|f| fx_view(f.kind)/>
+        </div>
+    }
+}
+
+/// Colors of the confetti.
+const CONFETTI: [&str; 6] = ["#198754", "#ffc107", "#0d6efd", "#dc3545", "#6f42c1", "#20c997"];
+
+fn fx_view(kind: FxKind) -> AnyView {
+    match kind {
+        FxKind::Taken { name, color, rect } => {
+            let (cx, cy) = (rect.left + rect.width / 2.0, rect.top + rect.height / 2.0);
+            // spread evenly around the tap: golden angle, three distances
+            let burst = (0..14)
+                .map(|i| {
+                    let style = format!(
+                        "--a:{:.0}deg;--d:{}px;background:{}",
+                        f64::from(i) * 137.5,
+                        38 + 14 * (i % 3),
+                        CONFETTI[i as usize % CONFETTI.len()],
+                    );
+                    view! { <span style=style></span> }
+                })
+                .collect_view();
+            view! {
+                <div
+                    class="fx-taken"
+                    style:top=format!("{}px", rect.top)
+                    style:left=format!("{}px", rect.left)
+                    style:width=format!("{}px", rect.width)
+                    style:height=format!("{}px", rect.height)
+                    style:color=color
+                >
+                    <span class="fx-check">"✓"</span>
+                    <span class="fx-name">{name}</span>
+                </div>
+                <div class="fx-burst" style:top=format!("{cy}px") style:left=format!("{cx}px")>
+                    {burst}
+                </div>
+            }
+            .into_any()
+        }
+        FxKind::ShoppingDone => {
+            let confetti = (0..70)
+                .map(|i| {
+                    let style = format!(
+                        "left:{:.1}%;--t:{:.2}s;--w:{:.2}s;--r:{}deg;background:{}",
+                        (f64::from(i) * 61.8) % 100.0,
+                        1.6 + f64::from(i % 7) * 0.18,
+                        f64::from(i % 10) * 0.06,
+                        (i * 47) % 360,
+                        CONFETTI[i as usize % CONFETTI.len()],
+                    );
+                    view! { <span class="fx-confetti" style=style></span> }
+                })
+                .collect_view();
+            view! {
+                {confetti}
+                <div class="fx-done">"Spesa finita! 🎉"</div>
+            }
+            .into_any()
+        }
     }
 }
 
@@ -321,6 +464,18 @@ fn SuggestedRow(suggested: Suggested) -> impl IntoView {
 fn ListPage() -> impl IntoView {
     let ctx = ctx();
     let rows = move || with_group_breaks(ctx.loaded().list);
+    // the list became empty right after taking a product here: celebrate
+    // (not when it is emptied elsewhere, or found empty)
+    Effect::new(move |_| {
+        if let Some(Ok(state)) = ctx.state.get()
+            && ctx.just_taken.get_value()
+        {
+            ctx.just_taken.set_value(false);
+            if state.list.is_empty() {
+                ctx.play(FxKind::ShoppingDone, FX_DONE);
+            }
+        }
+    });
     view! {
         <Header link="/spesa"/>
         <NewProductForm/>
@@ -488,11 +643,19 @@ fn ListRow(product: Product, group_break: bool) -> impl IntoView {
     let invalid = RwSignal::new(false);
 
     let name = product.name;
+    let color = category_color(original);
+    let form = NodeRef::<leptos::html::Form>::new();
     let take = {
         let name = name.clone();
         move |ev: SubmitEvent| {
             ev.prevent_default();
+            // where the row is, before it disappears
+            if let Some(rect) = screen_rect(form) {
+                ctx.play(FxKind::Taken { name: name.clone(), color, rect }, FX_TAKEN);
+            }
+            buzz();
             done.set(true);
+            ctx.just_taken.set_value(true);
             ctx.mutate(take_product(id));
             ctx.offer_undo(format!("Preso: {name}"), UndoAction::Restore(id), done);
         }
@@ -509,8 +672,8 @@ fn ListRow(product: Product, group_break: bool) -> impl IntoView {
 
     view! {
         {group_break.then(|| view! { <div class="group-gap"></div> })}
-        <form class="input-group input-group-sm row-item" class:d-none=done on:submit=take>
-            <RowName id name title="Preso" bold=true color=category_color(original)/>
+        <form node_ref=form class="input-group input-group-sm row-item" class:d-none=done on:submit=take>
+            <RowName id name title="Preso" bold=true color=color/>
             <CategoryInput value=category invalid on_commit=Some(save)/>
         </form>
     }
