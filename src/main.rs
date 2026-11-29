@@ -40,13 +40,26 @@ struct Args {
     /// Seconds between two checks of the Alexa shopping list
     #[arg(long, default_value_t = 30)]
     alexa_interval: u64,
+    /// Send "Spesa finita..." to Telegram when the list becomes empty; also sends
+    /// the backup problems. Reads TELEGRAM_TOKEN and TELEGRAM_CHAT_ID from
+    /// `<path>/config.ini`.
+    #[arg(long)]
+    telegram: bool,
+    /// Status file written by tools/backup-db.sh: a failed or missing backup is
+    /// shown at the top of the app (and sent to Telegram with --telegram)
+    #[arg(long)]
+    backup_status: Option<PathBuf>,
+    /// Hours after which the last backup is too old (the nightly backup stopped)
+    #[arg(long, default_value_t = 30)]
+    backup_max_age: u64,
     /// Directory with the web assets built by cargo-leptos (pkg/).
     /// Default: `site` next to the executable if present, otherwise target/site.
     #[arg(long)]
     site: Option<PathBuf>,
 }
 
-/// How often the database is checked for changes.
+/// How often the database is checked for changes when the operating system cannot
+/// notify them (normally it does: see `db::watch_changes`).
 const WATCH_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Server-Sent Events stream: one `db` event every time the database changes.
@@ -105,6 +118,26 @@ async fn main() -> anyhow::Result<()> {
     if let Some(login) = &args.alexa {
         spesa::alexa::spawn(login.clone(), Duration::from_secs(args.alexa_interval.max(5)))?;
         println!("Alexa:    {} (every {} s)", login.display(), args.alexa_interval.max(5));
+    }
+    let telegram = if args.telegram {
+        let config = args.path.join("config.ini");
+        let telegram = spesa::notify::Telegram::load(&config)?;
+        println!("Telegram: {}", config.display());
+        Some(telegram)
+    } else {
+        None
+    };
+    if let Some(file) = &args.backup_status {
+        println!("Backup:   {} (max {} h)", file.display(), args.backup_max_age);
+    }
+    if telegram.is_some() || args.backup_status.is_some() {
+        let config = spesa::notify::Config {
+            data_dir: args.path.clone(),
+            telegram,
+            backup_status: args.backup_status.clone(),
+            backup_max_age: Duration::from_secs(args.backup_max_age * 3600),
+        };
+        spesa::notify::spawn(config, changes.clone());
     }
     println!("Database: {}", spesa::db::db_path(&args.path).display());
     println!("Assets:   {}", options.site_root);

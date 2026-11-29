@@ -257,6 +257,7 @@ fn Header(link: &'static str) -> impl IntoView {
             ctx.state.get().and_then(|s| s.err()).map(|e| e.to_string())
         })
     };
+    let backup_problem = move || ctx.state.get().and_then(|s| s.ok()).and_then(|s| s.backup_problem);
     view! {
         <nav class="navbar navbar-dark bg-dark">
             <div class="container-fluid">
@@ -272,6 +273,9 @@ fn Header(link: &'static str) -> impl IntoView {
                 <div class="alert alert-danger m-1 py-1" on:click=move |_| ctx.error.set(None)>
                     {e}
                 </div>
+            })}
+            {move || backup_problem().map(|p| view! {
+                <div class="alert alert-warning m-1 py-1">"⚠️ Backup dei database: " {p}</div>
             })}
         </Transition>
     }

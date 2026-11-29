@@ -42,6 +42,9 @@ pub struct State {
     pub removed: Vec<Removed>,
     /// Catalog products due to be bought again, most overdue first.
     pub suggested: Vec<Suggested>,
+    /// Problem with the nightly database backup, shown at the top of the app.
+    #[serde(default)]
+    pub backup_problem: Option<String>,
 }
 
 // ---------------------------------------------------------------------------

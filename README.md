@@ -20,7 +20,7 @@ Niente jQuery né JavaScript scritto a mano; da fuori arriva solo il CSS di Boot
 | `tools/alexa_login.py`   | login Amazon (una volta sola) per l'importazione da Alexa |
 | `src/main.rs`            | server web (axum) |
 | `src/bin/init_db.rs`     | crea il database da `lista.txt` |
-| `src/bin/telegram_bot.rs`| notifica Telegram |
+| `src/notify.rs`          | notifica Telegram ("Spesa finita...") e controllo dei backup (solo server) |
 | `style/main.css`         | stile (unico file, sopra Bootstrap) |
 
 Il database è lo stesso della versione Python: il `database.db` esistente funziona così com'è.
@@ -61,12 +61,17 @@ cargo leptos build --release
 
 ### Aggiornamento automatico
 
-Le pagine aperte si aggiornano da sole, entro circa mezzo secondo, quando il database cambia,
-chiunque lo modifichi: un altro telefono, l'app Python, il bot, `sqlite3` a mano, oppure un nuovo
-`database.db` copiato sopra quello vecchio.
+Le pagine aperte si aggiornano da sole, in qualche decina di millisecondi, quando il database
+cambia, chiunque lo modifichi: un altro telefono, l'app Python, Alexa, `sqlite3` a mano, oppure
+un nuovo `database.db` copiato sopra quello vecchio.
 
-- **Server:** una connessione dedicata controlla `PRAGMA data_version` ogni 500 ms
-  (`db::watch_changes`) e avvisa i browser con Server-Sent Events su `/api/events`.
+- **Server** (`db::watch_changes`): il sistema operativo avvisa quando un file della cartella
+  del database viene scritto, creato, cancellato o rinominato (inotify su Linux, FSEvents su
+  macOS, tramite il crate `notify`); le letture non contano. Ogni avviso è confermato con
+  `PRAGMA data_version`, che cambia solo quando una modifica è completa, e i browser sono
+  avvisati con Server-Sent Events su `/api/events`. Senza avvisi il server non fa niente, salvo
+  un controllo di sicurezza ogni minuto; se il sistema non offre le notifiche, torna a
+  controllare ogni 500 ms.
 - **Browser:** a ogni avviso ricarica i dati, senza perdere ciò che si sta scrivendo.
   Se la connessione cade (server riavviato, telefono in standby), il browser si riconnette
   da solo e ricarica i dati.
@@ -115,24 +120,41 @@ file. Se il login viene revocato (cambio password, "esci da tutti i dispositivi"
 Il server serve anche i file del frontend (`pkg/`). Li cerca, in quest'ordine:
 in `--site <dir>`, poi nella cartella `site` accanto all'eseguibile, poi in `target/site`.
 
-Gli altri due programmi:
+### Telegram e controllo dei backup
+
+Con `--telegram` il server manda "Spesa finita..." su Telegram quando la lista si svuota (prima lo
+faceva il programma separato `telegram_bot`, lanciato da cron). Legge `config.ini` nella
+cartella dei dati, come l'app Python, e usa `last_number.txt` per non mandare due volte lo stesso
+messaggio:
+
+```ini
+[DEFAULT]
+TELEGRAM_TOKEN = 123456:ABC...
+TELEGRAM_CHAT_ID = -100123456
+```
+
+Con `--backup-status <file>` il server legge l'esito del backup notturno (il file di stato scritto
+da `tools/backup-db.sh`, vedi sotto). Se il backup è fallito, o l'ultimo riuscito è più vecchio di
+`--backup-max-age` ore (default 30: il backup notturno non parte più), l'app mostra un avviso
+giallo in cima a tutte le pagine e, con `--telegram`, arriva un messaggio; un altro avvisa quando
+il problema è risolto.
+
+"Spesa finita..." parte appena la lista si svuota (il server si accorge di ogni modifica al
+database appena succede, vedi "Aggiornamento automatico"); il file di stato del backup è controllato ogni 10 minuti (il
+backup si fa una volta al giorno), e un messaggio Telegram non riuscito viene ritentato con la
+stessa cadenza o alla modifica successiva della lista.
+
+```sh
+spesa --path <cartella-dati> --telegram --backup-status ~/spesa-rs/db-backup.status
+```
+
+L'altro programma:
 
 ```sh
 cargo build --release --features ssr --bins
 
 # crea database.db da lista.txt (CANCELLA le tabelle esistenti!)
 ./target/release/init_db --db database.db --lista lista.txt
-
-# da lanciare periodicamente (cron): invia "Spesa finita..." quando la lista si svuota
-./target/release/telegram_bot --path <cartella-dati>
-```
-
-`telegram_bot` legge `database.db`, `last_number.txt` e `config.ini` nella cartella indicata:
-
-```ini
-[DEFAULT]
-TELEGRAM_TOKEN = 123456:ABC...
-TELEGRAM_CHAT_ID = -100123456
 ```
 
 ## Deploy sul Raspberry Pi
@@ -150,7 +172,6 @@ riavvia e verifica. Se la verifica fallisce, stampa i comandi per tornare indiet
 cp deploy.env.example deploy.env     # una volta sola: indirizzo del Pi, servizi, porte
 tools/deploy-rpi.sh                  # server + frontend, con riavvio
 tools/deploy-rpi.sh --css            # solo il frontend (es. style/main.css), senza riavvio
-tools/deploy-rpi.sh --bot            # anche telegram_bot
 ```
 
 `deploy.env` è escluso da git. Serve l'accesso ssh con chiave e `sudo` senza password per
@@ -172,7 +193,7 @@ cargo zigbuild --release --features ssr --bins --target armv7-unknown-linux-musl
 ```
 
 I binari per il Pi finiscono in `target/armv7-unknown-linux-musleabihf/release/`
-(`spesa`, `telegram_bot`, `init_db`).
+(`spesa`, `init_db`).
 
 `.cargo/config.toml` imposta `LEPTOS_OUTPUT_NAME = "spesa"`: cargo-leptos lo fa da solo, ma
 `zigbuild`/`cross` no. Senza, il server fa chiedere alle pagine `pkg/spesa_bg.wasm`, che non
@@ -184,7 +205,6 @@ esiste: le pagine si vedono, ma i bottoni non fanno niente (funzionano solo i li
 |---|---|---|
 | solo `style/main.css` | `target/site` | no: i file sono letti a ogni richiesta |
 | codice Rust, dipendenze o `version` in `Cargo.toml` | `spesa` **e** `target/site` insieme | sì |
-| `src/bin/telegram_bot.rs` (o `db.rs`, `model.rs`) | anche `telegram_bot` | no: lo lancia cron |
 
 Server e WASM vanno aggiornati **insieme**: se la pagina generata dal server e il WASM non
 combaciano (anche solo il numero di versione), la pagina si blocca.
@@ -201,8 +221,6 @@ ssh <utente>@<host> "cd spesa-rs && mkdir -p backup &&
 
 scp target/armv7-unknown-linux-musleabihf/release/spesa <utente>@<host>:spesa-rs/spesa.new
 scp -r target/site <utente>@<host>:spesa-rs/site.new
-# solo se è cambiato il bot:
-# scp target/armv7-unknown-linux-musleabihf/release/telegram_bot <utente>@<host>:spesa-rs/telegram_bot.new
 
 ssh <utente>@<host> "cd spesa-rs &&
   mv spesa.new spesa &&
@@ -211,10 +229,11 @@ ssh <utente>@<host> "cd spesa-rs &&
 ```
 
 La prima installazione: `ssh <utente>@<host> mkdir -p spesa-rs`, poi copia `spesa`,
-`telegram_bot`, `target/site` (come `spesa-rs/site`) e, se usi Alexa, `alexa.json`. Avvio:
+`target/site` (come `spesa-rs/site`) e, se usi Alexa, `alexa.json`. Avvio:
 
 ```sh
-~/spesa-rs/spesa --port 9080 --path <cartella-dati> --site ~/spesa-rs/site --alexa ~/spesa-rs/alexa.json
+~/spesa-rs/spesa --port 9080 --path <cartella-dati> --site ~/spesa-rs/site \
+  --alexa ~/spesa-rs/alexa.json --telegram --backup-status ~/spesa-rs/db-backup.status
 ```
 
 Per tenerlo sempre attivo conviene un servizio systemd (nell'esempio sopra si chiama `spesa`)
@@ -251,7 +270,9 @@ sudo systemctl restart spesa
 fa una copia coerente di ogni database con `sqlite3 .backup`, ne controlla l'integrità e la
 comprime in `~/spesa-rs/db-backup/NOME-AAAAMMGG-HHMM.db.gz`. Tiene 14 giorni in locale e, con
 [rclone](https://rclone.org), copia tutto su Google Drive, dove tiene 90 giorni. Le opzioni sono
-descritte all'inizio dello script.
+descritte all'inizio dello script. A ogni esecuzione scrive l'esito in
+`~/spesa-rs/db-backup.status`, che il server controlla con `--backup-status` (vedi "Telegram e
+controllo dei backup").
 
 `rclone` è un unico file eseguibile: `tools/deploy-rpi.sh` lo installa in `~/spesa-rs/bin` se
 manca. Il collegamento a Google Drive va fatto una volta a mano, dal Mac (si apre il login Google

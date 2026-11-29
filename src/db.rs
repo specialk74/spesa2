@@ -117,17 +117,49 @@ where
 /// another program (e.g. the Python app), the `sqlite3` shell, or the file being
 /// replaced. The returned counter is incremented at every change.
 ///
-/// A dedicated connection polls `PRAGMA data_version`, which changes whenever
-/// another connection commits.
-pub fn watch_changes(interval: Duration) -> tokio::sync::watch::Receiver<u64> {
+/// The operating system tells when a file in the database's directory is written,
+/// created, removed or renamed (inotify on Linux, FSEvents on macOS): the
+/// database itself, its `-journal`/`-wal` files, a restored copy. Each notice is
+/// confirmed with `PRAGMA data_version` on a dedicated connection, which changes
+/// only when another connection commits: one commit makes several notices, some
+/// in the middle of the write. A check every [`FALLBACK_CHECK`] covers notices
+/// that never come (network disk, inotify limit reached); without notifications
+/// at all the database is checked every `poll_interval`.
+pub fn watch_changes(poll_interval: Duration) -> tokio::sync::watch::Receiver<u64> {
     let path = DB_PATH.get().expect("db::init must be called first").clone();
     let (tx, rx) = tokio::sync::watch::channel(0u64);
+    let (fs_tx, fs_rx) = std::sync::mpsc::channel();
+    let fs_watcher = watch_directory(&path, fs_tx);
+    let wait = match &fs_watcher {
+        Ok(_) => FALLBACK_CHECK,
+        Err(e) => {
+            eprintln!("db-watcher: no filesystem notifications ({e}): checking every {poll_interval:?}");
+            poll_interval
+        }
+    };
+    let db_name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     std::thread::Builder::new()
         .name("db-watcher".into())
         .spawn(move || {
+            let _fs_watcher = fs_watcher; // notifications stop when it is dropped
             let mut watcher = Watcher::default();
+            if let Err(e) = watcher.poll(&path) {
+                watcher.fail(&e);
+            }
             while !tx.is_closed() {
-                std::thread::sleep(interval);
+                match fs_rx.recv_timeout(wait) {
+                    Ok(event) => {
+                        if !concerns(&event, &db_name) {
+                            continue;
+                        }
+                        // the rest of the write: one check for the whole commit
+                        std::thread::sleep(SETTLE);
+                        while fs_rx.try_recv().is_ok() {}
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    // no notifications at all: plain polling
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => std::thread::sleep(wait),
+                }
                 match watcher.poll(&path) {
                     Ok(true) => tx.send_modify(|n| *n += 1),
                     Ok(false) => {}
@@ -137,6 +169,43 @@ pub fn watch_changes(interval: Duration) -> tokio::sync::watch::Receiver<u64> {
         })
         .expect("cannot start the db-watcher thread");
     rx
+}
+
+/// Check of the database when no notification arrives.
+const FALLBACK_CHECK: Duration = Duration::from_secs(60);
+/// Pause after the first notification, to let the commit finish.
+const SETTLE: Duration = Duration::from_millis(20);
+
+/// Notifications for the directory of the database. Only writes, creations,
+/// removals and renames: reads (ours included) would wake the watcher for nothing.
+fn watch_directory(
+    db: &Path,
+    tx: std::sync::mpsc::Sender<notify::Result<notify::Event>>,
+) -> notify::Result<notify::RecommendedWatcher> {
+    use notify::{EventKindMask, Watcher as _};
+    let kinds = EventKindMask::CREATE
+        | EventKindMask::REMOVE
+        | EventKindMask::MODIFY_DATA
+        | EventKindMask::MODIFY_NAME;
+    let mut watcher = notify::RecommendedWatcher::new(tx, notify::Config::default().with_event_kinds(kinds))?;
+    let dir = match db.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    };
+    watcher.watch(dir, notify::RecursiveMode::NonRecursive)?;
+    Ok(watcher)
+}
+
+/// Whether a notification is about the database (`database.db`, `database.db-journal`,
+/// `-wal`, `-shm`) and not another file of the directory, e.g. `last_number.txt`.
+/// Errors count as "maybe": the check is cheap.
+fn concerns(event: &notify::Result<notify::Event>, db_name: &str) -> bool {
+    match event {
+        Ok(event) => event.paths.iter().any(|p| {
+            p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(db_name))
+        }),
+        Err(_) => true,
+    }
 }
 
 #[derive(Default)]
@@ -249,7 +318,7 @@ fn recently_removed(conn: &Connection) -> rusqlite::Result<Vec<Removed>> {
 }
 
 /// Current time, Unix seconds.
-fn now() -> i64 {
+pub fn now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64)
@@ -307,6 +376,7 @@ fn load_state_at(conn: &Connection, now: i64) -> rusqlite::Result<State> {
             conn,
             "SELECT id, name, category, count FROM spesa WHERE toTake=1 ORDER BY category, name",
         )?,
+        backup_problem: None, // filled by api::get_state
     })
 }
 

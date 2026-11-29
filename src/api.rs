@@ -7,7 +7,9 @@ use crate::model::State;
 /// Catalog and shopping list.
 #[server]
 pub async fn get_state() -> Result<State, ServerFnError> {
-    crate::db::run(|conn| crate::db::load_state(conn)).await
+    let mut state = crate::db::run(|conn| crate::db::load_state(conn)).await?;
+    state.backup_problem = crate::notify::backup_problem();
+    Ok(state)
 }
 
 /// Puts a product on the list by name (creating it if new).

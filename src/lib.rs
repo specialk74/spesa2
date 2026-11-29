@@ -5,6 +5,7 @@
 //! - [`api`]: server functions called by the UI
 //! - [`db`]: SQLite access (server only)
 //! - [`alexa`]: import from the Alexa shopping list (server only)
+//! - [`notify`]: Telegram messages and backup checks (server only)
 
 pub mod api;
 pub mod app;
@@ -15,6 +16,8 @@ pub mod model;
 pub mod alexa;
 #[cfg(feature = "ssr")]
 pub mod db;
+#[cfg(feature = "ssr")]
+pub mod notify;
 
 /// Entry point of the WASM bundle: makes the server-rendered page interactive.
 #[cfg(feature = "hydrate")]

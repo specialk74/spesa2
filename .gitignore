@@ -10,3 +10,5 @@ __pycache__/
 /backup-rpi
 
 /deploy.env
+/personal_doc
+
