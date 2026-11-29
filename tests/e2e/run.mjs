@@ -1,0 +1,381 @@
+#!/usr/bin/env node
+// End-to-end tests of the interface: the real server and the real WASM in a
+// headless Chrome, with the touch screen of a phone, on a test database (no real
+// data). Run by the CI after the build, and by hand:
+//
+//   cargo leptos build --release
+//   node tests/e2e/run.mjs [--server target/release/spesa] [--site target/site]
+//
+// Chrome: $CHROME, otherwise the usual places (google-chrome, chromium, macOS app).
+// Node 22.13+ (built-in WebSocket and node:sqlite), no npm packages.
+//
+// Each test starts from the same database (fixture below) and a fresh page.
+
+import { spawn, execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync, existsSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createServer } from 'node:net';
+import { DatabaseSync } from 'node:sqlite';
+
+// ---------------------------------------------------------------------------
+// Arguments, tools
+
+const arg = (name, def) => {
+    const i = process.argv.indexOf(name);
+    return i > 0 ? process.argv[i + 1] : def;
+};
+const SERVER = arg('--server', 'target/release/spesa');
+const SITE = arg('--site', 'target/site');
+const ONLY = arg('--only', ''); // run only the tests whose name contains this
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function findChrome() {
+    const candidates = [
+        process.env.CHROME,
+        '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+        'google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser',
+    ].filter(Boolean);
+    for (const c of candidates) {
+        if (c.startsWith('/')) { if (existsSync(c)) return c; continue; }
+        try { return execFileSync('which', [c]).toString().trim(); } catch { /* next */ }
+    }
+    throw new Error('Chrome not found: set $CHROME');
+}
+
+const freePort = () => new Promise((resolve) => {
+    const s = createServer();
+    s.listen(0, '127.0.0.1', () => { const { port } = s.address(); s.close(() => resolve(port)); });
+});
+
+async function waitFor(what, fn, timeout = 5000, every = 50) {
+    const end = Date.now() + timeout;
+    let last;
+    while (Date.now() < end) {
+        try { last = await fn(); if (last) return last; } catch (e) { last = e; }
+        await sleep(every);
+    }
+    throw new Error(`timeout (${timeout} ms) waiting for: ${what} (last: ${last})`);
+}
+
+// ---------------------------------------------------------------------------
+// Test database
+
+const DAY = 86400;
+const NOW = Math.floor(Date.now() / 1000);
+
+// On the list: four products in three category groups (33 | 35 | 61, 63).
+// In the catalog: three bought often, and "Caffè", bought every week and last
+// bought 9 days ago, so it is in "Da ricomprare".
+const PRODUCTS = [
+    [1, 'Ammorbidente', 33, 10, 1],
+    [2, 'Pane', 35, 20, 1],
+    [3, 'Spinaci', 61, 15, 1],
+    [4, 'Pomodorini', 63, 12, 1],
+    [5, 'Latte', 52, 30, 0],
+    [6, 'Mozzarella', 66, 25, 0],
+    [7, 'Uova', 51, 8, 0],
+    [8, 'Caffè', 46, 5, 0],
+];
+
+function resetDb(file) {
+    const db = new DatabaseSync(file);
+    db.exec(`
+        CREATE TABLE IF NOT EXISTS spesa (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE NOT NULL,
+            quantity INT NOT NULL, category INT NOT NULL, count INT NOT NULL, toTake BOOLEAN NOT NULL);
+        CREATE TABLE IF NOT EXISTS history (id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT UNIQUE,
+            spesa_id INTEGER NOT NULL, taken_at INTEGER);
+        CREATE TABLE IF NOT EXISTS postponed (spesa_id INTEGER PRIMARY KEY, until INTEGER NOT NULL);
+        DELETE FROM spesa; DELETE FROM history; DELETE FROM postponed;`);
+    const add = db.prepare('INSERT INTO spesa (id, name, quantity, category, count, toTake) VALUES (?, ?, 0, ?, ?, ?)');
+    for (const p of PRODUCTS) add.run(...p);
+    const buy = db.prepare('INSERT INTO history (spesa_id, taken_at) VALUES (?, ?)');
+    for (const weeksAgo of [5, 4, 3, 2]) buy.run(8, NOW - 9 * DAY - weeksAgo * 7 * DAY);
+    buy.run(8, NOW - 9 * DAY);
+    db.close();
+}
+
+function query(file, sql, ...params) {
+    const db = new DatabaseSync(file);
+    try { return db.prepare(sql).all(...params); } finally { db.close(); }
+}
+const one = (file, sql, ...params) => Object.values(query(file, sql, ...params)[0] ?? {})[0];
+
+// ---------------------------------------------------------------------------
+// Chrome DevTools Protocol
+
+class Page {
+    constructor(ws) {
+        this.ws = ws; this.id = 0; this.pending = new Map(); this.problems = [];
+        ws.onmessage = (e) => {
+            const m = JSON.parse(e.data);
+            if (m.id && this.pending.has(m.id)) { this.pending.get(m.id)(m); this.pending.delete(m.id); }
+            else if (m.method === 'Runtime.consoleAPICalled' && ['warning', 'error'].includes(m.params.type))
+                this.problems.push(m.params.args.map((a) => a.value ?? a.description).join(' ').slice(0, 300));
+            else if (m.method === 'Runtime.exceptionThrown')
+                this.problems.push('exception: ' + (m.params.exceptionDetails.exception?.description ?? '').slice(0, 300));
+        };
+    }
+    send(method, params = {}) {
+        return new Promise((resolve, reject) => {
+            const id = ++this.id;
+            this.pending.set(id, (m) => (m.error ? reject(new Error(`${method}: ${m.error.message}`)) : resolve(m.result)));
+            this.ws.send(JSON.stringify({ id, method, params }));
+        });
+    }
+    async eval(expression) {
+        const r = await this.send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true });
+        if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description ?? 'eval failed');
+        return r.result.value;
+    }
+    async open(url) {
+        await this.send('Page.navigate', { url });
+        // hydrated: the WASM has taken the page over (the navbar link works in the browser)
+        await waitFor('page loaded and hydrated', () => this.eval(
+            `document.readyState === 'complete' && !!document.querySelector('.navbar-brand') &&
+             !!document.querySelector('form.row-item')`), 10000);
+        await sleep(400);
+    }
+    /** Center of the row button whose text contains `text` (list or catalog, not "Tolti di recente"). */
+    async rowCenter(text) {
+        const r = await this.eval(`(() => {
+            const b = [...document.querySelectorAll('form.row-item:not(.removed) .row-btn')]
+                .find((b) => b.offsetHeight > 0 && b.textContent.includes(${JSON.stringify(text)}));
+            if (!b) return null;
+            const r = b.getBoundingClientRect();
+            return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+        })()`);
+        if (!r) throw new Error(`row "${text}" not found`);
+        return r;
+    }
+    async touch(point, holdMs = 50, moveTo = null) {
+        await this.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [point] });
+        if (moveTo) { await sleep(40); await this.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [moveTo] }); }
+        await sleep(holdMs);
+        await this.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    }
+    async tap(text) { await this.touch(await this.rowCenter(text)); }
+    async longPress(text) {
+        await this.touch(await this.rowCenter(text), 750);
+        await waitFor('rename field', () => this.eval(`!!document.querySelector('.name-edit')`));
+    }
+    async key(key, code = key) {
+        const vk = { Enter: 13, Escape: 27 }[key] ?? 0;
+        await this.send('Input.dispatchKeyEvent', { type: 'keyDown', key, code, windowsVirtualKeyCode: vk });
+        await this.send('Input.dispatchKeyEvent', { type: 'keyUp', key, code, windowsVirtualKeyCode: vk });
+    }
+    notice() { return this.eval(`document.querySelector('.undo-notice .undo-text')?.textContent ?? ''`); }
+    rowVisible(text) {
+        return this.eval(`[...document.querySelectorAll('form.row-item:not(.removed)')].some((r) =>
+            r.offsetHeight > 0 && getComputedStyle(r).opacity === '1' && r.textContent.includes(${JSON.stringify(text)}))`);
+    }
+    rowTop(text) {
+        return this.eval(`(() => { const r = [...document.querySelectorAll('form.row-item:not(.removed)')]
+            .find((r) => r.textContent.includes(${JSON.stringify(text)}));
+            return r ? Math.round(r.getBoundingClientRect().top) : null; })()`);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The tests: each gets the page (on a fresh database) and the database file
+
+function assert(ok, message) { if (!ok) throw new Error(message); }
+
+const TESTS = {
+    async 'lista: tocco, avviso e Annulla'(page, db) {
+        const history = one(db, 'SELECT COUNT(*) FROM history');
+        await page.tap('Ammorbidente');
+        await waitFor('notice "Preso: Ammorbidente"', async () => (await page.notice()) === 'Preso: Ammorbidente');
+        await waitFor('taken in the database', () => one(db, 'SELECT toTake FROM spesa WHERE id=1') === 0);
+        await page.eval(`document.querySelector('.undo-btn').click()`);
+        await waitFor('back on the list', () => one(db, 'SELECT toTake FROM spesa WHERE id=1') === 1);
+        assert(one(db, 'SELECT COUNT(*) FROM history') === history, 'history not restored');
+        await waitFor('row visible again', () => page.rowVisible('Ammorbidente'));
+        assert((await page.notice()) === '', 'notice still shown after Annulla');
+    },
+
+    async "lista: l'avviso sparisce da solo"(page, db) {
+        await page.tap('Pane');
+        await waitFor('notice', async () => (await page.notice()) !== '');
+        await waitFor('notice gone after ~5 s', async () => (await page.notice()) === '', 7000);
+        assert(one(db, 'SELECT toTake FROM spesa WHERE id=2') === 0, 'not taken');
+    },
+
+    async 'lista: scorrere non apre la modifica e non prende'(page, db) {
+        const c = await page.rowCenter('Pane');
+        await page.touch(c, 700, { x: c.x, y: c.y + 40 });
+        await sleep(400);
+        assert(!(await page.eval(`!!document.querySelector('.name-edit')`)), 'rename field opened');
+        assert(one(db, 'SELECT toTake FROM spesa WHERE id=2') === 1, 'product taken');
+    },
+
+    async 'lista: pressione lunga e rinomina'(page, db) {
+        await page.longPress('Pane');
+        assert(one(db, 'SELECT toTake FROM spesa WHERE id=2') === 1, 'long press took the product');
+        await page.eval(`document.querySelector('.name-edit').select()`);
+        await page.send('Input.insertText', { text: 'Pane integrale' });
+        await page.key('Enter');
+        await waitFor('renamed', () => one(db, 'SELECT name FROM spesa WHERE id=2') === 'Pane integrale');
+        assert(one(db, 'SELECT toTake FROM spesa WHERE id=2') === 1, 'Enter took the product');
+        await waitFor('row shows the new name', () => page.rowVisible('Pane integrale'));
+    },
+
+    async 'lista: nome già usato ed Esc'(page, db) {
+        await page.longPress('Pane');
+        await page.eval(`(() => { const i = document.querySelector('.name-edit'); i.value = 'ammorbidente';
+            i.dispatchEvent(new Event('input', { bubbles: true })); })()`);
+        await page.eval(`document.querySelector('.name-edit').parentElement.querySelector('.btn-success').click()`);
+        await waitFor('error "Esiste già"', () => page.eval(
+            `(document.querySelector('.alert-danger')?.textContent ?? '').includes('Esiste già un prodotto chiamato "Ammorbidente"')`));
+        assert(one(db, 'SELECT name FROM spesa WHERE id=2') === 'Pane', 'renamed anyway');
+        await page.longPress('Spinaci');
+        await page.send('Input.insertText', { text: 'XYZ' });
+        await page.key('Escape');
+        await waitFor('field closed', () => page.eval(`!document.querySelector('.name-edit')`));
+        assert(one(db, 'SELECT name FROM spesa WHERE id=3') === 'Spinaci', 'Esc renamed');
+    },
+
+    async 'lista: la riga sotto aspetta la dissolvenza, senza scatti'(page) {
+        const top = await page.rowTop('Ammorbidente');
+        const nextTop = await page.rowTop('Pane');
+        // sample every frame: opacity of the row taken, position of the one below
+        await page.eval(`window.__s = []; (() => { const t0 = performance.now(); const f = () => {
+            const rows = [...document.querySelectorAll('form.row-item:not(.removed)')];
+            const a = rows.find((r) => r.textContent.includes('Ammorbidente'));
+            const b = rows.find((r) => r.textContent.includes('Pane'));
+            window.__s.push({ t: performance.now() - t0, op: a && a.offsetHeight ? +getComputedStyle(a).opacity : 0,
+                y: b ? b.getBoundingClientRect().top : null });
+            if (performance.now() - t0 < 1600) requestAnimationFrame(f); }; requestAnimationFrame(f); })()`);
+        await page.tap('Ammorbidente');
+        await sleep(1900);
+        const s = await page.eval('window.__s');
+        const faded = s.find((x) => x.op <= 0.01)?.t;
+        const moved = s.find((x) => x.y !== null && x.y < nextTop - 1)?.t;
+        assert(faded !== undefined && moved !== undefined && moved >= faded,
+            `the row below moved at ${moved} ms, before the fade ended (${faded} ms)`);
+        let step = 0;
+        for (let i = 1; i < s.length; i++) step = Math.max(step, Math.abs(s[i].y - s[i - 1].y));
+        assert(step < 12, `jump of ${step.toFixed(1)} px between two frames`);
+        assert(Math.round(s.at(-1).y) === top, `the row below ended at ${s.at(-1).y}, not ${top}`);
+    },
+
+    async 'lista: doppio tocco preso una volta'(page, db) {
+        const c = await page.rowCenter('Spinaci');
+        await page.touch(c); await sleep(60); await page.touch(c);
+        await waitFor('taken', () => one(db, 'SELECT toTake FROM spesa WHERE id=3') === 0);
+        await sleep(800);
+        assert(one(db, 'SELECT COUNT(*) FROM history WHERE spesa_id=3') === 1, 'taken twice');
+    },
+
+    async 'lista: la rinomina resta aperta se la lista cambia'(page) {
+        await page.longPress('Pomodorini');
+        await page.eval(`document.querySelector('.name-edit').select()`);
+        await page.send('Input.insertText', { text: 'Pomodorini ciliegino' });
+        await page.tap('Ammorbidente');
+        await sleep(1500);
+        const v = await page.eval(`document.querySelector('.name-edit')?.value ?? 'closed'`);
+        assert(v === 'Pomodorini ciliegino', `rename field: ${v}`);
+    },
+
+    async 'lista: festa dopo l\'ultimo prodotto'(page) {
+        for (const name of ['Ammorbidente', 'Pane', 'Spinaci']) { await page.tap(name); await sleep(900); }
+        await page.tap('Pomodorini');
+        await sleep(250);
+        assert(!(await page.eval(`!!document.querySelector('.fx-done')`)), 'celebration while the row is still fading');
+        await waitFor('"Spesa finita!"', () => page.eval(
+            `(document.querySelector('.fx-done')?.textContent ?? '').includes('Spesa finita')`), 3000);
+    },
+
+    async 'catalogo: rimetti in lista e Annulla'(page, db) {
+        const before = query(db, 'SELECT count, category, toTake FROM spesa WHERE id=5')[0];
+        await page.tap('Latte');
+        await waitFor('notice "In lista: Latte"', async () => (await page.notice()) === 'In lista: Latte');
+        await waitFor('on the list', () => one(db, 'SELECT toTake FROM spesa WHERE id=5') === 1);
+        await page.eval(`document.querySelector('.undo-btn').click()`);
+        await waitFor('back as before', () => JSON.stringify(query(db, 'SELECT count, category, toTake FROM spesa WHERE id=5')[0])
+            === JSON.stringify(before));
+        await waitFor('row visible again', () => page.rowVisible('Latte'));
+    },
+
+    async 'catalogo: Da ricomprare e suggerimenti'(page) {
+        assert(await page.eval(`[...document.querySelectorAll('.row-item.suggested')].some((r) => r.textContent.includes('Caffè'))`),
+            '"Caffè" not in "Da ricomprare"');
+        await page.eval(`document.querySelector('form.my-3 input').focus()`);
+        await page.send('Input.insertText', { text: 'lat' });
+        await waitFor('suggestion "Latte"', () => page.eval(
+            `[...document.querySelectorAll('.autocomplete-menu .dropdown-item')].some((e) => e.textContent.includes('Latte'))`));
+    },
+
+    async 'navigazione nella pagina (WASM attivo)'(page) {
+        await page.eval(`window.__same = 1; document.querySelector('.navbar-brand').click()`);
+        await waitFor('on /spesa2 without reloading', () => page.eval(`location.pathname === '/spesa2' && window.__same === 1`));
+    },
+};
+
+// which page each test starts from
+const START = (name) => (name.startsWith('catalogo') || name.startsWith('navigazione') ? '/spesa' : '/spesa2');
+
+// ---------------------------------------------------------------------------
+// Run
+
+const work = mkdtempSync(join(tmpdir(), 'spesa-e2e-'));
+const db = join(work, 'database.db');
+resetDb(db);
+const children = [];
+const stop = () => {
+    for (const c of children) c.kill('SIGKILL');
+    // Chrome may still be writing its profile: retry, and never fail the run for it
+    try { rmSync(work, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch { /* temp dir */ }
+};
+process.on('exit', stop);
+process.on('SIGINT', () => process.exit(130));
+
+const port = await freePort();
+const server = spawn(SERVER, ['--port', String(port), '--path', work, '--site', SITE], { stdio: ['ignore', 'pipe', 'pipe'] });
+children.push(server);
+let serverLog = '';
+server.stdout.on('data', (d) => (serverLog += d));
+server.stderr.on('data', (d) => (serverLog += d));
+const base = `http://127.0.0.1:${port}`;
+await waitFor('server', async () => (await fetch(base + '/spesa')).ok, 15000).catch((e) => {
+    console.error(serverLog); throw e;
+});
+
+const debugPort = await freePort();
+const chrome = spawn(findChrome(), [
+    '--headless=new', '--no-sandbox', '--disable-gpu', `--remote-debugging-port=${debugPort}`,
+    `--user-data-dir=${join(work, 'chrome')}`, 'about:blank',
+], { stdio: 'ignore' });
+children.push(chrome);
+const target = await waitFor('Chrome', async () => {
+    const list = await (await fetch(`http://127.0.0.1:${debugPort}/json`)).json();
+    return list.find((t) => t.type === 'page');
+}, 15000);
+const ws = new WebSocket(target.webSocketDebuggerUrl);
+await new Promise((resolve, reject) => { ws.onopen = resolve; ws.onerror = reject; });
+const page = new Page(ws);
+await page.send('Runtime.enable');
+await page.send('Page.enable');
+await page.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 2, mobile: true });
+await page.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 });
+
+let failed = 0;
+const names = Object.keys(TESTS).filter((n) => n.includes(ONLY));
+for (const name of names) {
+    resetDb(db);
+    await sleep(300); // let the server notice the new data
+    page.problems = [];
+    const t0 = Date.now();
+    try {
+        await page.open(base + START(name));
+        await TESTS[name](page, db);
+        if (page.problems.length) throw new Error('console: ' + page.problems.join(' | '));
+        console.log(`ok    ${name} (${((Date.now() - t0) / 1000).toFixed(1)} s)`);
+    } catch (e) {
+        failed++;
+        console.log(`FAIL  ${name}\n      ${e.message}`);
+    }
+}
+console.log(`\n${names.length - failed} passati, ${failed} falliti`);
+process.exit(failed ? 1 : 0);

@@ -42,7 +42,15 @@ cargo install cargo-leptos --locked
 ```sh
 cargo leptos watch -- --path ~/spesa-data     # ricompila e ricarica la pagina a ogni modifica
 cargo test --features ssr                     # test
+cargo leptos build --release && node tests/e2e/run.mjs   # test dell'interfaccia in Chrome
 ```
+
+`tests/e2e/run.mjs` prova l'interfaccia vera (server + WASM) in Chrome headless, con lo schermo
+touch di un telefono, su un database di prova creato da zero: tocco e "Annulla", avviso che
+sparisce, pressione lunga e rinomina, nome già usato, scorrimento, dissolvenza della riga presa
+(la riga sotto non si muove prima e non fa scatti), doppio tocco, festa finale, catalogo,
+suggerimenti, navigazione e console senza errori. Serve Node 22.13+ (niente pacchetti npm);
+Chrome si trova da solo o con `$CHROME`; `--only <testo>` ne lancia solo alcuni.
 
 Poi apri http://localhost:9080/spesa.
 
@@ -195,10 +203,49 @@ alto; senza, la barra mostra la versione di `Cargo.toml`.
 3. pacchetto `spesa-<versione>-armv7-unknown-linux-musleabihf.tar.gz`: `spesa`, `init_db`,
    `site/`, `tools/backup-db.sh`, più il suo `.sha256`
 
+Anche i test dell'interfaccia (`tests/e2e/run.mjs`) girano nella pipeline, in Chrome: se uno
+fallisce non c'è release, e quindi niente arriva sul Pi.
+
 Solo per i push su `main`, alla fine crea la **GitHub Release** `v<versione>` con il pacchetto e,
 come note, i commit dalla release precedente. Il checkout deve avere tutta la storia
 (`fetch-depth: 0`), altrimenti `tools/version.sh` si ferma con un errore invece di dare un
 numero sbagliato.
+
+### Aggiornamenti delle dipendenze (Dependabot)
+
+`.github/dependabot.yml`: ogni lunedì GitHub apre delle pull request con gli aggiornamenti delle
+crate (minori e patch tutte insieme; Leptos a parte, perché anche un passaggio 0.8 → 0.9 può
+richiedere modifiche al codice; le versioni maggiori ognuna per conto suo) e delle azioni di
+GitHub. La pipeline le controlla (test dell'interfaccia compresi): se è verde, unirla crea una
+nuova versione, che il Pi installa da solo.
+
+## Aggiornamento automatico del Raspberry Pi
+
+Il Pi si aggiorna da solo: ogni 5 minuti (cron) `~/spesa-rs/install-release.sh --auto` guarda
+l'ultima release di GitHub e, se è più nuova di quella in funzione:
+
+1. la scarica e ne controlla il `.sha256`
+2. fa il backup di programma e `site`, copia, `sync`, sostituisce e riavvia i servizi
+3. verifica come `tools/deploy-rpi.sh` (servizi, pagine, `spesa.wasm`, versione, CSS, 304)
+4. se qualcosa non va **torna da solo alla versione precedente**, la verifica, la segna come
+   fallita (non la riprova ogni 5 minuti: aspetta la release successiva) e avvisa su Telegram
+5. se va bene, aggiorna anche gli script di supporto e tiene gli ultimi 3 backup
+
+Quindi: commit e push, la pipeline crea la release (circa 8 minuti), entro 5 minuti è sul Pi.
+È il Pi a chiedere a GitHub: GitHub non ha credenziali per entrare nel Pi né nella rete di casa.
+Non fa niente se in funzione c'è una versione più nuova (es. installata con `--local`), né
+durante un `tools/deploy-rpi.sh` lanciato a mano. Il log è in `~/spesa-rs/auto-update.log`
+(scrive solo quando installa qualcosa).
+
+Installazione (una volta): copia `tools/install-release.sh` e `tools/prune-backups.sh` in
+`~/spesa-rs`, crea `~/spesa-rs/update.env` da `tools/update.env.example` e aggiungi al crontab:
+
+```sh
+*/5 * * * * $HOME/spesa-rs/install-release.sh --auto >> $HOME/spesa-rs/auto-update.log 2>&1
+```
+
+A mano, sul Pi: `~/spesa-rs/install-release.sh --release 0.5.6` installa una versione precisa
+(anche per tornare indietro).
 
 ## Deploy sul Raspberry Pi
 

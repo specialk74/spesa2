@@ -56,6 +56,14 @@ GITHUB_REPO=${GITHUB_REPO:-$(git remote get-url origin | sed -E 's#^.*github\.co
 TARGET=armv7-unknown-linux-musleabihf
 STAMP=$(date +%Y%m%d-%H%M%S)
 
+# at the end, also on errors: the downloaded release, the "deploy in progress" marker
+work="" MARKED=0
+cleanup() {
+    [[ -n $work ]] && rm -rf "$work"
+    if [[ $MARKED == 1 ]]; then remote "$PI_DIR" <<<'rm -f "$1/.deploy-in-corso"' || true; fi
+}
+trap cleanup EXIT
+
 step() { printf '\n\033[1m==> %s\033[0m\n' "$*"; }
 # Runs the script read from stdin on the Pi with the given arguments. ssh joins its
 # arguments into one command line, so each one is quoted (e.g. "spesa spesa2").
@@ -106,8 +114,7 @@ else
         exit 1
     fi
     pkg=spesa-$VERSION-$TARGET
-    work=$(mktemp -d)
-    trap 'rm -rf "$work"' EXIT
+    work=$(mktemp -d) # removed by cleanup
     step "Scarico la release v$VERSION (commit ${commit:0:7}) da GitHub"
     for f in "$pkg.tar.gz" "$pkg.tar.gz.sha256"; do
         curl -fsSL -o "$work/$f" "https://github.com/$GITHUB_REPO/releases/download/v$VERSION/$f"
@@ -146,12 +153,17 @@ fi
 # tools/backup-db.sh è lanciato da cron sul Pi; rclone (un solo file eseguibile)
 # lo copia su Google Drive. rclone si installa solo se manca: la configurazione
 # di Google Drive (rclone config) resta da fare a mano, vedi README.
-step "Script di backup dei database e rclone ($PI_DIR/bin)"
+# meanwhile the automatic update (install-release.sh --auto, cron) waits
+remote "$PI_DIR" <<<'touch "$1/.deploy-in-corso"'
+MARKED=1
+
+step "Script di backup dei database e di aggiornamento automatico, rclone ($PI_DIR/bin)"
 scp -q -o BatchMode=yes "$BACKUP_SH" "$PI_HOST:$PI_DIR/backup-db.sh.new"
+scp -q -o BatchMode=yes tools/install-release.sh tools/prune-backups.sh "$PI_HOST:$PI_DIR/"
 remote "$PI_DIR" <<'EOF'
 set -euo pipefail
-cd "$1"; chmod 755 backup-db.sh.new && mv backup-db.sh.new backup-db.sh
-echo "  backup-db.sh aggiornato"
+cd "$1"; chmod 755 backup-db.sh.new install-release.sh prune-backups.sh && mv backup-db.sh.new backup-db.sh
+echo "  backup-db.sh, install-release.sh e prune-backups.sh aggiornati"
 EOF
 if remote "$PI_DIR" <<<'test -x "$1/bin/rclone"'; then
     echo "  rclone già installato"

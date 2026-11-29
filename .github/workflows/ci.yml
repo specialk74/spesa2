@@ -1,6 +1,8 @@
-# Every push: checks (clippy, tests) and builds for the Raspberry Pi.
+# Every push: checks (clippy, tests, interface tests in Chrome) and builds for the
+# Raspberry Pi.
 # Every push on main is also a version (tools/version.sh: 0.5.0, 0.5.1, ...),
-# published as a GitHub Release with what tools/deploy-rpi.sh installs.
+# published as a GitHub Release with what tools/deploy-rpi.sh installs, and what
+# the Pi installs by itself (tools/install-release.sh --auto, from cron).
 
 name: CI
 
@@ -67,6 +69,15 @@ jobs:
       - name: Frontend (target/site)
         run: cargo leptos build --release
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24 # built-in WebSocket and node:sqlite
+
+      # the real server (target/release/spesa, for this machine) and the real WASM in
+      # Chrome (already on the runner): a release is made only if they pass
+      - name: Test dell'interfaccia (Chrome)
+        run: node tests/e2e/run.mjs --server target/release/spesa --site target/site
+
       - name: Server per il Raspberry Pi
         run: cargo zigbuild --release --features ssr --bins --target "$PI_TARGET"
 
@@ -76,7 +87,7 @@ jobs:
           mkdir -p "dist/$pkg/tools"
           cp "target/$PI_TARGET/release/spesa" "target/$PI_TARGET/release/init_db" "dist/$pkg/"
           cp -r target/site "dist/$pkg/site"
-          cp tools/backup-db.sh "dist/$pkg/tools/"
+          cp tools/backup-db.sh tools/install-release.sh tools/prune-backups.sh "dist/$pkg/tools/"
           # the version must be inside the binary, as tools/deploy-rpi.sh checks
           grep -aqF "$SPESA_VERSION" "dist/$pkg/spesa"
           tar -C dist -czf "dist/$pkg.tar.gz" "$pkg"

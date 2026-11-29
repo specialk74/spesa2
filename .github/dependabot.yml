@@ -1,0 +1,34 @@
+# Weekly updates of the dependencies, as pull requests: the CI checks them (tests
+# included); merging one makes a new version, installed on the Pi by itself.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    groups:
+      # Leptos and its crates together, apart from the rest: for a 0.x version even
+      # 0.8 → 0.9 is a "minor" update, and it may need code changes
+      leptos:
+        patterns: ["leptos", "leptos_*", "server_fn*"]
+      # minor and patch updates of all the other crates in one pull request;
+      # a major one gets its own
+      dipendenze:
+        patterns: ["*"]
+        exclude-patterns: ["leptos", "leptos_*", "server_fn*"]
+        update-types: [minor, patch]
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "deps"
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    groups:
+      azioni:
+        patterns: ["*"]
+    commit-message:
+      prefix: "ci"
