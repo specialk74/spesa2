@@ -147,6 +147,21 @@ jobs:
             --title "SpesaApp $VERSION" \
             --notes-file dist/notes.md
 
+      # every push makes a release: only the last ones are kept (to go back with
+      # install-release.sh / deploy-rpi.sh --release); older ones, and their tags,
+      # are deleted. Any version can still be built from its commit.
+      - name: Tengo solo le ultime 5 release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KEEP: 5
+        run: |
+          gh release list --repo "$GITHUB_REPOSITORY" --limit 1000 --exclude-drafts \
+              --json tagName,createdAt --jq "sort_by(.createdAt) | reverse | .[$KEEP:] | .[].tagName" |
+          while read -r tag; do
+            echo "cancello $tag"
+            gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag
+          done
+
   # Dependabot pull requests with minor or patch updates are merged by themselves
   # once everything above passed (tests in Chrome included); major updates wait
   # for a merge by hand. Then the CI runs on main and makes the release, which the

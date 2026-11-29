@@ -211,6 +211,11 @@ come note, i commit dalla release precedente. Il checkout deve avere tutta la st
 (`fetch-depth: 0`), altrimenti `tools/version.sh` si ferma con un errore invece di dare un
 numero sbagliato.
 
+Su GitHub restano solo le **ultime 5 release** (e i loro tag): a ogni nuova release la pipeline
+cancella le più vecchie. Sono quelle a cui si può tornare con `--release`; una versione più
+vecchia si ricompila dal suo commit (`tools/deploy-rpi.sh --local`). I pacchetti intermedi della
+pipeline (artifact) scadono da soli dopo 14 giorni.
+
 ### Aggiornamenti delle dipendenze (Dependabot)
 
 `.github/dependabot.yml`: ogni lunedì GitHub apre delle pull request con gli aggiornamenti delle
@@ -252,7 +257,7 @@ Installazione (una volta): copia `tools/install-release.sh` e `tools/prune-backu
 ```
 
 A mano, sul Pi: `~/spesa-rs/install-release.sh --release 0.5.6` installa una versione precisa
-(anche per tornare indietro).
+(anche per tornare indietro; su GitHub ci sono le ultime 5).
 
 ## Deploy sul Raspberry Pi
 
@@ -269,7 +274,7 @@ tornare indietro.
 ```sh
 cp deploy.env.example deploy.env     # una volta sola: indirizzo del Pi, servizi, porte
 tools/deploy-rpi.sh                  # l'ultima release di GitHub (vedi "Versioni e pipeline")
-tools/deploy-rpi.sh --release 0.5.1  # una release precisa, anche per tornare indietro
+tools/deploy-rpi.sh --release 0.5.1  # una delle ultime 5 release, anche per tornare indietro
 tools/deploy-rpi.sh --local          # compila sul Mac (anche modifiche non committate)
 tools/deploy-rpi.sh --css            # solo il frontend (es. style/main.css), senza riavvio
 ```
