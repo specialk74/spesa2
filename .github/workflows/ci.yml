@@ -1,0 +1,131 @@
+# Every push: checks (clippy, tests) and builds for the Raspberry Pi.
+# Every push on main is also a version (tools/version.sh: 0.5.0, 0.5.1, ...),
+# published as a GitHub Release with what tools/deploy-rpi.sh installs.
+
+name: CI
+
+on:
+  push:
+  pull_request:
+
+# a newer push on the same branch makes the older run useless
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  PI_TARGET: armv7-unknown-linux-musleabihf
+
+jobs:
+  build:
+    name: Controlli e build
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # tools/version.sh counts the commits
+
+      - name: Versione
+        id: version
+        run: |
+          version=$(tools/version.sh)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "SPESA_VERSION=$version" >> "$GITHUB_ENV"
+          echo "### Versione $version" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown,armv7-unknown-linux-musleabihf
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1 # same as on the Mac, known to work with cargo-zigbuild
+
+      - name: Strumenti (cargo-leptos, cargo-zigbuild)
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-leptos,cargo-zigbuild
+
+      - name: Clippy (server)
+        run: cargo clippy --features ssr --all-targets -- -D warnings
+
+      - name: Clippy (browser, WASM)
+        run: cargo clippy --lib --features hydrate --target wasm32-unknown-unknown -- -D warnings
+
+      - name: Test
+        run: cargo test --features ssr
+
+      - name: Frontend (target/site)
+        run: cargo leptos build --release
+
+      - name: Server per il Raspberry Pi
+        run: cargo zigbuild --release --features ssr --bins --target "$PI_TARGET"
+
+      - name: Pacchetto
+        run: |
+          pkg="spesa-$SPESA_VERSION-$PI_TARGET"
+          mkdir -p "dist/$pkg/tools"
+          cp "target/$PI_TARGET/release/spesa" "target/$PI_TARGET/release/init_db" "dist/$pkg/"
+          cp -r target/site "dist/$pkg/site"
+          cp tools/backup-db.sh "dist/$pkg/tools/"
+          # the version must be inside the binary, as tools/deploy-rpi.sh checks
+          grep -aqF "$SPESA_VERSION" "dist/$pkg/spesa"
+          tar -C dist -czf "dist/$pkg.tar.gz" "$pkg"
+          (cd dist && sha256sum "$pkg.tar.gz" > "$pkg.tar.gz.sha256")
+
+      - name: Note della release (commit dalla release precedente)
+        run: |
+          prev=$(git describe --tags --abbrev=0 --match 'v*' HEAD 2>/dev/null || true)
+          {
+            echo "Commit: $GITHUB_SHA"
+            echo
+            git log --no-merges --format='- %s (%h)' -n 50 ${prev:+"$prev..HEAD"}
+          } > dist/notes.md
+          cat dist/notes.md
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: spesa-rpi
+          path: |
+            dist/*.tar.gz
+            dist/*.sha256
+            dist/notes.md
+          retention-days: 14
+
+  release:
+    name: Release
+    needs: build
+    # only pushes on main of this repository (never pull requests)
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: spesa-rpi
+          path: dist
+
+      - name: GitHub Release v${{ needs.build.outputs.version }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          if gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "v$VERSION esiste già (pipeline rilanciata): niente da fare"
+            exit 0
+          fi
+          gh release create "v$VERSION" dist/*.tar.gz dist/*.sha256 \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "SpesaApp $VERSION" \
+            --notes-file dist/notes.md

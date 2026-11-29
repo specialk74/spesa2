@@ -13,3 +13,4 @@ __pycache__/
 /personal_doc
 .DS_Store
 
+/dist

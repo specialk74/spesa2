@@ -19,8 +19,12 @@ use crate::model::{
     describe_every, parse_category, suggest_categories, suggest_products, with_group_breaks,
 };
 
-/// Shown in the navbar: the `version` in Cargo.toml.
-const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Shown in the navbar: `SPESA_VERSION` set at build time by tools/version.sh
+/// (GitHub Actions, tools/deploy-rpi.sh), otherwise the `version` in Cargo.toml.
+const VERSION: &str = match option_env!("SPESA_VERSION") {
+    Some(v) => v,
+    None => env!("CARGO_PKG_VERSION"),
+};
 
 /// Server-Sent Events endpoint notifying database changes.
 pub const EVENTS_URL: &str = "/api/events";

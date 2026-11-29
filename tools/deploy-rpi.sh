@@ -35,7 +35,9 @@ BUILDER=${BUILDER:-zigbuild}
 
 TARGET=armv7-unknown-linux-musleabihf
 BIN_DIR=target/$TARGET/release
-VERSION=$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -1)
+# same version as GitHub Actions (see tools/version.sh), shown in the navbar
+VERSION=$(tools/version.sh)
+export SPESA_VERSION=$VERSION
 STAMP=$(date +%Y%m%d-%H%M%S)
 
 step() { printf '\n\033[1m==> %s\033[0m\n' "$*"; }
@@ -67,7 +69,7 @@ fi
 if [[ $CSS_ONLY == 0 ]]; then
     [[ -f $BIN_DIR/spesa ]] || { echo "Manca $BIN_DIR/spesa" >&2; exit 1; }
     # without LEPTOS_OUTPUT_NAME (see .cargo/config.toml) the pages would ask for spesa_bg.wasm
-    if ! grep -aq "$VERSION" "$BIN_DIR/spesa"; then
+    if ! grep -aqF "$VERSION" "$BIN_DIR/spesa"; then
         echo "$BIN_DIR/spesa non contiene la versione $VERSION: è vecchio? (togli --no-build)" >&2; exit 1
     fi
 fi

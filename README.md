@@ -168,6 +168,28 @@ cargo build --release --features ssr --bins
 ./target/release/init_db --db database.db --lista lista.txt
 ```
 
+## Versioni e pipeline (GitHub Actions)
+
+Ogni push su `main` è una versione. Il numero lo calcola `tools/version.sh` dalla storia git,
+senza commit da fare: MAJOR.MINOR vengono da `version` in `Cargo.toml` (si cambiano a mano per un
+traguardo), PATCH cresce di uno a ogni commit dopo l'ultima modifica di quella riga. Esempio:
+il commit che imposta `0.5.0` è la 0.5.0, i successivi 0.5.1, 0.5.2... Con modifiche non
+committate il numero finisce con `+mod`. Il numero arriva al programma con la variabile
+`SPESA_VERSION` (`tools/deploy-rpi.sh` e la pipeline la impostano) ed è mostrato nella barra in
+alto; senza, la barra mostra la versione di `Cargo.toml`.
+
+`.github/workflows/ci.yml`, a ogni push (e pull request):
+
+1. `clippy` (server e WASM, senza avvisi) e test
+2. frontend (`cargo leptos build --release`) e server per il Pi (`cargo zigbuild`, armv7 musl)
+3. pacchetto `spesa-<versione>-armv7-unknown-linux-musleabihf.tar.gz`: `spesa`, `init_db`,
+   `site/`, `tools/backup-db.sh`, più il suo `.sha256`
+
+Solo per i push su `main`, alla fine crea la **GitHub Release** `v<versione>` con il pacchetto e,
+come note, i commit dalla release precedente. Il checkout deve avere tutta la storia
+(`fetch-depth: 0`), altrimenti `tools/version.sh` si ferma con un errore invece di dare un
+numero sbagliato.
+
 ## Deploy sul Raspberry Pi
 
 Su un Raspberry Pi a 32 bit (armv7), soprattutto con un sistema operativo datato, la scelta più
