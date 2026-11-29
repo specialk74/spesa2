@@ -245,6 +245,39 @@ rm -rf site && cp -r backup/site-prima-<data> site
 sudo systemctl restart spesa
 ```
 
+## Backup dei database
+
+`tools/backup-db.sh` (sul Pi: `~/spesa-rs/backup-db.sh`, aggiornato da `tools/deploy-rpi.sh`)
+fa una copia coerente di ogni database con `sqlite3 .backup`, ne controlla l'integrità e la
+comprime in `~/spesa-rs/db-backup/NOME-AAAAMMGG-HHMM.db.gz`. Tiene 14 giorni in locale e, con
+[rclone](https://rclone.org), copia tutto su Google Drive, dove tiene 90 giorni. Le opzioni sono
+descritte all'inizio dello script.
+
+`rclone` è un unico file eseguibile: `tools/deploy-rpi.sh` lo installa in `~/spesa-rs/bin` se
+manca. Il collegamento a Google Drive va fatto una volta a mano, dal Mac (si apre il login Google
+nel browser del Mac, il tunnel ssh porta la risposta al Pi):
+
+```sh
+ssh -L 53682:127.0.0.1:53682 <utente>@<host> \
+  '~/spesa-rs/bin/rclone config create gdrive drive scope=drive.file'
+```
+
+Con `scope=drive.file` rclone vede solo i file che crea lui. Poi, nel crontab del Pi
+(`crontab -e`), un backup ogni notte:
+
+```sh
+30 3 * * * REMOTE=gdrive:SpesaApp-backup RCLONE=$HOME/spesa-rs/bin/rclone $HOME/spesa-rs/backup-db.sh Spesa=<cartella-dati>/database.db >> $HOME/spesa-rs/db-backup.log 2>&1
+```
+
+**Ripristino** (da una copia locale o scaricata dalla cartella `SpesaApp-backup` di Drive):
+
+```sh
+sudo systemctl stop spesa
+cp <cartella-dati>/database.db <cartella-dati>/database-prima-del-ripristino.db
+gunzip -c Spesa-AAAAMMGG-HHMM.db.gz > <cartella-dati>/database.db
+sudo systemctl start spesa
+```
+
 ## Differenze rispetto all'originale
 
 - **Interfaccia**: un solo insieme di componenti al posto dei due template quasi identici.

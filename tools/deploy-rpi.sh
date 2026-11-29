@@ -78,6 +78,35 @@ if [[ $CSS_ONLY == 0 ]]; then
 fi
 [[ $BOT == 0 || -f $BIN_DIR/telegram_bot ]] || { echo "Manca $BIN_DIR/telegram_bot" >&2; exit 1; }
 
+# --- 1b. Backup dei database: script e rclone ---------------------------------
+# tools/backup-db.sh è lanciato da cron sul Pi; rclone (un solo file eseguibile)
+# lo copia su Google Drive. rclone si installa solo se manca: la configurazione
+# di Google Drive (rclone config) resta da fare a mano, vedi README.
+step "Script di backup dei database e rclone ($PI_DIR/bin)"
+scp -q -o BatchMode=yes tools/backup-db.sh "$PI_HOST:$PI_DIR/backup-db.sh.new"
+remote "$PI_DIR" <<'EOF'
+set -euo pipefail
+cd "$1"; chmod 755 backup-db.sh.new && mv backup-db.sh.new backup-db.sh
+echo "  backup-db.sh aggiornato"
+EOF
+if remote "$PI_DIR" <<<'test -x "$1/bin/rclone"'; then
+    echo "  rclone già installato"
+else
+    tmp=$(mktemp -d)
+    rv=$(curl -fsSL https://downloads.rclone.org/version.txt | awk '{print $2}')
+    zip=rclone-$rv-linux-arm-v7.zip
+    echo "  scarico rclone $rv (linux-arm-v7)"
+    curl -fsSL -o "$tmp/$zip" "https://downloads.rclone.org/$rv/$zip"
+    curl -fsSL -o "$tmp/SHA256SUMS" "https://downloads.rclone.org/$rv/SHA256SUMS"
+    (cd "$tmp" && grep " $zip\$" SHA256SUMS | shasum -a 256 -c - >/dev/null) \
+        || { echo "Checksum di rclone sbagliato" >&2; rm -rf "$tmp"; exit 1; }
+    unzip -q -j "$tmp/$zip" '*/rclone' -d "$tmp"
+    remote "$PI_DIR" <<<'mkdir -p "$1/bin"'
+    scp -q -o BatchMode=yes "$tmp/rclone" "$PI_HOST:$PI_DIR/bin/rclone.new"
+    remote "$PI_DIR" <<<'cd "$1/bin" && chmod 755 rclone.new && mv rclone.new rclone && ./rclone version | head -1'
+    rm -rf "$tmp"
+fi
+
 # --- 2. Backup sul Pi ---------------------------------------------------------
 step "Backup sul Pi ($PI_HOST:$PI_DIR/backup, *-prima-$STAMP)"
 remote "$PI_DIR" "$STAMP" "$CSS_ONLY" "$BOT" <<'EOF'
