@@ -19,6 +19,13 @@ updates:
         exclude-patterns: ["leptos", "leptos_*", "server_fn*"]
         update-types: [minor, patch]
     open-pull-requests-limit: 5
+    ignore:
+      # tower-http stays on the same 0.x as leptos_axum (now 0.6): a newer one in
+      # Cargo.toml puts two versions in the program, +112 KB on the Pi for nothing.
+      # Patch updates (0.6.x) still come. When Leptos moves to a newer tower-http
+      # (a Leptos update, merged by hand), update it in Cargo.toml together.
+      - dependency-name: tower-http
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
     commit-message:
       prefix: "deps"
 
