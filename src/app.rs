@@ -85,6 +85,10 @@ struct Ctx {
     fx: RwSignal<Vec<Fx>>,
     /// A product was just taken: if the list becomes empty, it is celebrated.
     just_taken: StoredValue<bool>,
+    /// Products taken on `/spesa2` whose row is still fading out (see [`LEAVE_TIME`]):
+    /// they stay in the list until then, so that the next row does not take their
+    /// place while they are still visible.
+    leaving: RwSignal<Vec<Product>>,
 }
 
 /// A visual effect, drawn above the page by [`Effects`] and removed when it ends.
@@ -96,9 +100,8 @@ struct Fx {
 
 #[derive(Clone)]
 enum FxKind {
-    /// A product taken on `/spesa2`: its row turns green, is crossed out and flies
-    /// away, with a burst of confetti. `rect` is where the row was on the screen.
-    Taken { name: String, color: &'static str, rect: Rect },
+    /// A burst of confetti around `rect` (a product taken on `/spesa2`).
+    Burst { rect: Rect },
     /// The last product was taken: confetti everywhere and "Spesa finita!".
     ShoppingDone,
 }
@@ -112,8 +115,11 @@ struct Rect {
     height: f64,
 }
 
-/// How long the effect of a taken product lasts.
-const FX_TAKEN: Duration = Duration::from_millis(800);
+/// How long the burst of confetti lasts.
+const FX_BURST: Duration = Duration::from_millis(700);
+/// How long the row of a taken product takes to leave: it turns green, fades out
+/// sideways, then its space closes (`row-leave` in main.css, a bit shorter).
+const LEAVE_TIME: Duration = Duration::from_millis(750);
 /// How long the "Spesa finita!" celebration lasts.
 const FX_DONE: Duration = Duration::from_millis(3000);
 
@@ -197,6 +203,9 @@ impl Ctx {
         self.undo.set(None);
         // the row may be gone already (the state was reloaded): then it comes back with the data
         let _ = undo.row.try_set(false);
+        if let UndoAction::Restore(id) = undo.action {
+            self.leaving.update(|l| l.retain(|p| p.id != id));
+        }
         match undo.action {
             UndoAction::Restore(id) => self.mutate(restore_product(id)),
             UndoAction::Unlist(id, category) => self.mutate(unlist_product(id, category)),
@@ -237,6 +246,7 @@ pub fn App() -> impl IntoView {
         undo: RwSignal::new(None),
         fx: RwSignal::new(Vec::new()),
         just_taken: StoredValue::new(false),
+        leaving: RwSignal::new(Vec::new()),
     });
     // Effects run only in the browser: reload whenever the database changes.
     Effect::new(move |_| listen_db_changes(refresh));
@@ -272,7 +282,7 @@ const CONFETTI: [&str; 6] = ["#198754", "#ffc107", "#0d6efd", "#dc3545", "#6f42c
 
 fn fx_view(kind: FxKind) -> AnyView {
     match kind {
-        FxKind::Taken { name, color, rect } => {
+        FxKind::Burst { rect } => {
             let (cx, cy) = (rect.left + rect.width / 2.0, rect.top + rect.height / 2.0);
             // spread evenly around the tap: golden angle, three distances
             let burst = (0..14)
@@ -287,17 +297,6 @@ fn fx_view(kind: FxKind) -> AnyView {
                 })
                 .collect_view();
             view! {
-                <div
-                    class="fx-taken"
-                    style:top=format!("{}px", rect.top)
-                    style:left=format!("{}px", rect.left)
-                    style:width=format!("{}px", rect.width)
-                    style:height=format!("{}px", rect.height)
-                    style:color=color
-                >
-                    <span class="fx-check">"✓"</span>
-                    <span class="fx-name">{name}</span>
-                </div>
                 <div class="fx-burst" style:top=format!("{cy}px") style:left=format!("{cx}px")>
                     {burst}
                 </div>
@@ -463,15 +462,30 @@ fn SuggestedRow(suggested: Suggested) -> impl IntoView {
 #[component]
 fn ListPage() -> impl IntoView {
     let ctx = ctx();
-    let rows = move || with_group_breaks(ctx.loaded().list);
-    // the list became empty right after taking a product here: celebrate
-    // (not when it is emptied elsewhere, or found empty)
+    // the list, plus the rows still leaving, where they were (same order as the server)
+    let rows = move || {
+        let mut list = ctx.loaded().list;
+        for p in ctx.leaving.get() {
+            if !list.iter().any(|q| q.id == p.id) {
+                list.push(p);
+            }
+        }
+        list.sort_by(|a, b| (a.category, &a.name).cmp(&(b.category, &b.name)));
+        with_group_breaks(list)
+    };
+    // the list became empty right after taking a product here: celebrate once
+    // the last row is gone (not when it is emptied elsewhere, or found empty)
     Effect::new(move |_| {
+        let leaving = ctx.leaving.get();
         if let Some(Ok(state)) = ctx.state.get()
             && ctx.just_taken.get_value()
         {
-            ctx.just_taken.set_value(false);
-            if state.list.is_empty() {
+            // the list may not be reloaded yet: the rows leaving are already taken
+            let remaining = state.list.iter().any(|p| !leaving.iter().any(|l| l.id == p.id));
+            if remaining {
+                ctx.just_taken.set_value(false);
+            } else if leaving.is_empty() {
+                ctx.just_taken.set_value(false);
                 ctx.play(FxKind::ShoppingDone, FX_DONE);
             }
         }
@@ -642,24 +656,35 @@ fn ListRow(product: Product, group_break: bool) -> impl IntoView {
     let category = RwSignal::new(original.to_string());
     let invalid = RwSignal::new(false);
 
-    let name = product.name;
     let color = category_color(original);
     let form = NodeRef::<leptos::html::Form>::new();
+    let leaving = move || ctx.leaving.with(|l| l.iter().any(|p| p.id == id));
+    // height of the row, for the closing of its space at the end of the fade
+    let height = RwSignal::new(String::new());
     let take = {
-        let name = name.clone();
+        let product = product.clone();
         move |ev: SubmitEvent| {
             ev.prevent_default();
-            // where the row is, before it disappears
+            if leaving() {
+                return; // already taken, still fading out
+            }
             if let Some(rect) = screen_rect(form) {
-                ctx.play(FxKind::Taken { name: name.clone(), color, rect }, FX_TAKEN);
+                height.set(format!("{}px", rect.height));
+                ctx.play(FxKind::Burst { rect }, FX_BURST);
             }
             buzz();
+            // the row stays in the list until it has faded out, then leaves it
+            ctx.leaving.update(|l| l.push(product.clone()));
+            set_timeout(move || ctx.leaving.update(|l| l.retain(|p| p.id != id)), LEAVE_TIME);
+            // after the fade the row stays hidden until the reloaded list drops it
+            // (a slow server must not show it again); "Annulla" shows it again
             done.set(true);
             ctx.just_taken.set_value(true);
             ctx.mutate(take_product(id));
-            ctx.offer_undo(format!("Preso: {name}"), UndoAction::Restore(id), done);
+            ctx.offer_undo(format!("Preso: {}", product.name), UndoAction::Restore(id), done);
         }
     };
+    let name = product.name;
     let save = Callback::new(move |()| match parse_category(&category.get_untracked()) {
         Some(cat) => {
             invalid.set(false);
@@ -672,7 +697,14 @@ fn ListRow(product: Product, group_break: bool) -> impl IntoView {
 
     view! {
         {group_break.then(|| view! { <div class="group-gap"></div> })}
-        <form node_ref=form class="input-group input-group-sm row-item" class:d-none=done on:submit=take>
+        <form
+            node_ref=form
+            class="input-group input-group-sm row-item"
+            class:leaving=leaving
+            class:d-none=move || done.get() && !leaving()
+            style:--row-height=height
+            on:submit=take
+        >
             <RowName id name title="Preso" bold=true color=color/>
             <CategoryInput value=category invalid on_commit=Some(save)/>
         </form>
