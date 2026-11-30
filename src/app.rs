@@ -9,10 +9,11 @@ use leptos_meta::{MetaTags, Stylesheet, Title, provide_meta_context};
 use leptos_router::components::{Route, Router, Routes};
 use leptos_router::path;
 
-use crate::icons::{IconCheck, IconClose, IconPlus};
+use crate::icons::{IconCheck, IconClose, IconPause, IconPlus};
 use crate::api::{
-    add_product, get_state, postpone_product, put_back, rename_product, restore_product,
-    set_category, take_product, unlist_product, unpostpone_product,
+    add_product, get_state, hold_product, postpone_product, put_back, rename_product,
+    restore_product, set_category, take_product, unhold_product, unlist_product,
+    unpostpone_product,
 };
 use crate::model::{
     Product, Removed, State, Suggested, category_color, category_label, describe_ago,
@@ -83,8 +84,11 @@ struct Ctx {
     undo: RwSignal<Option<Undo>>,
     /// Visual effects playing above the page (see [`Effects`]).
     fx: RwSignal<Vec<Fx>>,
-    /// A product was just taken: if the list becomes empty, it is celebrated.
+    /// A product was just taken here: if that closes the shopping, it is celebrated.
     just_taken: StoredValue<bool>,
+    /// Shoppings closed when last seen (`State::sessions`): when it grows, the
+    /// shopping was just finished.
+    seen_sessions: StoredValue<Option<i64>>,
     /// Products taken on `/spesa2` whose row is still fading out (see [`LEAVE_TIME`]):
     /// they stay in the list until then, so that the next row does not take their
     /// place while they are still visible.
@@ -165,6 +169,10 @@ enum UndoAction {
     Take(i64),
     /// Undo "non ora".
     Unpostpone(i64),
+    /// Undo "accantona".
+    Unhold(i64),
+    /// Undo "back from hold".
+    Hold(i64),
 }
 
 impl Ctx {
@@ -211,6 +219,8 @@ impl Ctx {
             UndoAction::Unlist(id, category) => self.mutate(unlist_product(id, category)),
             UndoAction::Take(id) => self.mutate(take_product(id)),
             UndoAction::Unpostpone(id) => self.mutate(unpostpone_product(id)),
+            UndoAction::Unhold(id) => self.mutate(unhold_product(id)),
+            UndoAction::Hold(id) => self.mutate(hold_product(id)),
         }
     }
 
@@ -246,6 +256,7 @@ pub fn App() -> impl IntoView {
         undo: RwSignal::new(None),
         fx: RwSignal::new(Vec::new()),
         just_taken: StoredValue::new(false),
+        seen_sessions: StoredValue::new(None),
         leaving: RwSignal::new(Vec::new()),
     });
     // Effects run only in the browser: reload whenever the database changes.
@@ -474,20 +485,28 @@ fn ListPage() -> impl IntoView {
         list.sort_by(|a, b| (a.category, &a.name).cmp(&(b.category, &b.name)));
         list
     });
-    // the list became empty right after taking a product here: celebrate once
-    // the last row is gone (not when it is emptied elsewhere, or found empty)
+    // a shopping was closed by a product taken here (`State::sessions` grew):
+    // celebrate once the last row is gone. Not when it is closed elsewhere. The
+    // products on hold come back on the list at the same time.
     Effect::new(move |_| {
         let leaving = ctx.leaving.get();
-        if let Some(Ok(state)) = ctx.state.get()
-            && ctx.just_taken.get_value()
-        {
-            // the list may not be reloaded yet: the rows leaving are already taken
-            let remaining = state.list.iter().any(|p| !leaving.iter().any(|l| l.id == p.id));
-            if remaining {
-                ctx.just_taken.set_value(false);
-            } else if leaving.is_empty() {
-                ctx.just_taken.set_value(false);
-                ctx.play(FxKind::ShoppingDone, FX_DONE);
+        let Some(Ok(state)) = ctx.state.get() else { return };
+        match ctx.seen_sessions.get_value() {
+            None => ctx.seen_sessions.set_value(Some(state.sessions)),
+            Some(seen) if state.sessions > seen => {
+                if leaving.is_empty() {
+                    ctx.seen_sessions.set_value(Some(state.sessions));
+                    if ctx.just_taken.get_value() {
+                        ctx.just_taken.set_value(false);
+                        ctx.play(FxKind::ShoppingDone, FX_DONE);
+                    }
+                }
+            }
+            Some(_) => {
+                // still products to take (besides the rows leaving): not the last one
+                if state.list.iter().any(|p| !leaving.iter().any(|l| l.id == p.id)) {
+                    ctx.just_taken.set_value(false);
+                }
             }
         }
     });
@@ -503,6 +522,7 @@ fn ListPage() -> impl IntoView {
                 key=|p| p.clone()
                 children=move |p| view! { <ListRow product=p list=rows/> }
             />
+            <HeldSection/>
             <RemovedSection/>
         </Transition>
     }
@@ -687,6 +707,14 @@ fn ListRow(product: Product, list: Signal<Vec<Product>>) -> impl IntoView {
             ctx.offer_undo(format!("Preso: {}", product.name), UndoAction::Restore(id), done);
         }
     };
+    // "accantona" (from the long press): out of this shopping, back when it is over
+    let hold = Callback::new({
+        let name = product.name.clone();
+        move |()| {
+            ctx.mutate(hold_product(id));
+            ctx.offer_undo(format!("Accantonato: {name}"), UndoAction::Unhold(id), done);
+        }
+    });
     let name = product.name;
     let save = Callback::new(move |()| match parse_category(&category.get_untracked()) {
         Some(cat) => {
@@ -709,8 +737,51 @@ fn ListRow(product: Product, list: Signal<Vec<Product>>) -> impl IntoView {
             style:--row-height=height
             on:submit=take
         >
-            <RowName id name title="Preso" bold=true color=color/>
+            <RowName id name title="Preso" bold=true color=color on_hold=hold/>
             <CategoryInput value=category invalid on_commit=Some(save)/>
+        </form>
+    }
+}
+
+/// "Accantonati": products kept out of the current shopping; they come back on
+/// the list when it is over. Tapping one puts it back now.
+#[component]
+fn HeldSection() -> impl IntoView {
+    let ctx = ctx();
+    let rows = move || ctx.loaded().held;
+    view! {
+        {move || {
+            (!rows().is_empty()).then(|| view! {
+                <h2 class="section-title">"Accantonati · alla prossima spesa"</h2>
+            })
+        }}
+        <For each=rows key=|p| p.clone() children=|p| view! { <HeldRow product=p/> }/>
+    }
+}
+
+/// A product on hold: tapping it puts it back into the current shopping.
+#[component]
+fn HeldRow(product: Product) -> impl IntoView {
+    let ctx = ctx();
+    let id = product.id;
+    let done = RwSignal::new(false);
+    let name = product.name.clone();
+    let submit = move |ev: SubmitEvent| {
+        ev.prevent_default();
+        done.set(true);
+        ctx.mutate(unhold_product(id));
+        ctx.offer_undo(format!("Di nuovo nella spesa: {name}"), UndoAction::Hold(id), done);
+    };
+    view! {
+        <form class="input-group input-group-sm row-item held" class:d-none=done on:submit=submit>
+            <button
+                class="form-control name row-btn"
+                type="submit"
+                title="Rimetti nella spesa di adesso"
+                style:color=category_color(product.category)
+            >
+                {product.name}
+            </button>
         </form>
     }
 }
@@ -765,17 +836,28 @@ fn RowName(
     detail: Option<String>,
     #[prop(optional)] bold: bool,
     #[prop(optional)] color: Option<&'static str>,
+    /// Shows ⏸ ("accantona") next to ✓ and ✕ (shopping list only).
+    #[prop(optional)]
+    on_hold: Option<Callback<()>>,
 ) -> impl IntoView {
     let ctx = ctx();
     let editing = RwSignal::new(false);
     let draft = RwSignal::new(name.clone());
-    let press = LongPress::new({
-        let name = name.clone();
-        move || {
-            draft.set(name.clone());
-            editing.set(true);
-        }
-    });
+    // dragging the name to the right puts the product on hold, like ⏸
+    let press = RowGesture::new(
+        {
+            let name = name.clone();
+            move || {
+                draft.set(name.clone());
+                editing.set(true);
+            }
+        },
+        on_hold,
+    );
+    let drag = press.drag;
+    let dragging = Signal::derive(move || drag.get() > 0);
+    let swipe_ready = Signal::derive(move || drag.get() >= RowGesture::SWIPE_DONE);
+    let shift = Signal::derive(move || (drag.get() > 0).then(|| format!("translateX({}px)", drag.get())));
     let save = {
         let name = name.clone();
         move || {
@@ -806,11 +888,13 @@ fn RowName(
                         type="submit"
                         title=title
                         style:color=color
+                        class:dragging=dragging
+                        class:swipe-ready=swipe_ready
+                        style:transform=shift
                         on:pointerdown=move |ev| press.down(&ev)
                         on:pointermove=move |ev| press.moved(&ev)
-                        on:pointerup=move |_| press.cancel()
+                        on:pointerup=move |_| press.up()
                         on:pointercancel=move |_| press.cancel()
-                        on:pointerleave=move |_| press.cancel()
                         on:contextmenu=move |ev: MouseEvent| ev.prevent_default()
                         on:click=move |ev| press.click(&ev)
                     >
@@ -845,6 +929,19 @@ fn RowName(
             }>
                 <IconCheck/>
             </button>
+            {on_hold.map(|hold| view! {
+                <button
+                    class="btn btn-outline-warning btn-icon btn-hold"
+                    type="button"
+                    title="Accantona: la prossima spesa"
+                    on:click=move |_| {
+                        editing.set(false);
+                        hold.run(());
+                    }
+                >
+                    <IconPause/>
+                </button>
+            })}
             <button
                 class="btn btn-outline-secondary btn-icon"
                 type="button"
@@ -857,26 +954,46 @@ fn RowName(
     }
 }
 
-/// Long press detection on a row: [`LONG_PRESS`] without lifting the finger or
-/// moving it (moving = scrolling). The click that follows is then not a tap.
+/// Gestures on the name of a row ([`RowName`]):
+/// - **tap** (finger down and up without moving): the click goes on and submits
+///   the row (take, put back...): the only way to do it;
+/// - **long press** ([`LONG_PRESS`] without moving): `on_long` (rename);
+/// - **drag to the right**, only with `on_swipe` (shopping list): the name follows
+///   the finger; released past [`RowGesture::SWIPE_DONE`] it runs `on_swipe`
+///   ("accantona"), otherwise it goes back;
+/// - any other movement (scrolling, short or vertical drags): nothing, and the
+///   click the phone may still send afterwards is cancelled.
 #[derive(Clone, Copy)]
-struct LongPress {
+struct RowGesture {
     on_long: Callback<()>,
+    on_swipe: Option<Callback<()>>,
     timer: StoredValue<Option<TimeoutHandle>>,
     start: StoredValue<(i32, i32)>,
-    fired: StoredValue<bool>,
+    /// The finger moved past [`RowGesture::SLOP`]: decided, swipe or scroll.
+    moved: StoredValue<bool>,
+    /// Not a tap (long press done, or moved): the click is cancelled.
+    not_tap: StoredValue<bool>,
+    swiping: StoredValue<bool>,
+    /// How far the name is dragged to the right, in CSS pixels (for the view).
+    drag: RwSignal<i32>,
 }
 
-impl LongPress {
-    /// How far the finger can move before it is a scroll, in CSS pixels.
+impl RowGesture {
+    /// How far the finger can move and still be a tap, in CSS pixels.
     const SLOP: i32 = 10;
+    /// How far to drag to the right to put the product on hold, in CSS pixels.
+    const SWIPE_DONE: i32 = 90;
 
-    fn new(on_long: impl Fn() + Send + Sync + 'static) -> Self {
+    fn new(on_long: impl Fn() + Send + Sync + 'static, on_swipe: Option<Callback<()>>) -> Self {
         Self {
             on_long: Callback::new(move |()| on_long()),
+            on_swipe,
             timer: StoredValue::new(None),
             start: StoredValue::new((0, 0)),
-            fired: StoredValue::new(false),
+            moved: StoredValue::new(false),
+            not_tap: StoredValue::new(false),
+            swiping: StoredValue::new(false),
+            drag: RwSignal::new(0),
         }
     }
 
@@ -884,13 +1001,15 @@ impl LongPress {
         if ev.button() != 0 {
             return; // right or middle mouse button
         }
-        self.cancel();
-        self.fired.set_value(false);
+        self.cancel_timer();
+        self.moved.set_value(false);
+        self.not_tap.set_value(false);
+        self.swiping.set_value(false);
         self.start.set_value((ev.client_x(), ev.client_y()));
         let handle = set_timeout_with_handle(
             move || {
                 self.timer.set_value(None);
-                self.fired.set_value(true);
+                self.not_tap.set_value(true);
                 self.on_long.run(());
             },
             LONG_PRESS,
@@ -900,21 +1019,55 @@ impl LongPress {
 
     fn moved(self, ev: &PointerEvent) {
         let (x, y) = self.start.get_value();
-        if (ev.client_x() - x).abs() > Self::SLOP || (ev.client_y() - y).abs() > Self::SLOP {
-            self.cancel();
+        let (dx, dy) = (ev.client_x() - x, ev.client_y() - y);
+        if !self.moved.get_value() && (dx.abs() > Self::SLOP || dy.abs() > Self::SLOP) {
+            // decided once, at the first real movement: to the right is a swipe
+            // (where possible), anything else a scroll
+            self.moved.set_value(true);
+            self.not_tap.set_value(true);
+            self.cancel_timer();
+            self.swiping.set_value(self.on_swipe.is_some() && dx > 0 && dx.abs() > dy.abs());
+        }
+        if self.swiping.get_value() {
+            self.drag.set(dx.max(0));
         }
     }
 
+    fn up(self) {
+        self.cancel_timer();
+        if !self.swiping.get_value() {
+            return;
+        }
+        self.swiping.set_value(false);
+        match self.on_swipe {
+            Some(on_swipe) if self.drag.get_untracked() >= Self::SWIPE_DONE => {
+                on_swipe.run(());
+                // the row moves to "Accantonati" when the list is reloaded; if that
+                // does not happen (error), the name comes back
+                let drag = self.drag;
+                set_timeout(move || { let _ = drag.try_set(0); }, Duration::from_millis(1500));
+            }
+            _ => self.drag.set(0),
+        }
+    }
+
+    /// The browser took the gesture over (e.g. scrolling): nothing happens.
     fn cancel(self) {
+        self.cancel_timer();
+        self.swiping.set_value(false);
+        self.drag.set(0);
+    }
+
+    fn cancel_timer(self) {
         if let Some(handle) = self.timer.try_update_value(Option::take).flatten() {
             handle.clear();
         }
     }
 
-    /// After a long press, the click is not a tap: it must not submit the row.
+    /// Only a tap submits the row: not after a long press or a movement.
     fn click(self, ev: &MouseEvent) {
-        if self.fired.get_value() {
-            self.fired.set_value(false);
+        if self.not_tap.get_value() {
+            self.not_tap.set_value(false);
             ev.prevent_default();
         }
     }

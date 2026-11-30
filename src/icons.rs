@@ -34,6 +34,12 @@ pub fn IconClose() -> impl IntoView {
     view! { <Icon path="M6.5 6.5l11 11M17.5 6.5l-11 11"/> }
 }
 
+/// Pause: put a product on hold ("accantona").
+#[component]
+pub fn IconPause() -> impl IntoView {
+    view! { <Icon path="M8.5 5.5v13M15.5 5.5v13"/> }
+}
+
 /// Plus: add a product.
 #[component]
 pub fn IconPlus() -> impl IntoView {

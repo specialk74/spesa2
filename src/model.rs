@@ -42,6 +42,13 @@ pub struct State {
     pub removed: Vec<Removed>,
     /// Catalog products due to be bought again, most overdue first.
     pub suggested: Vec<Suggested>,
+    /// "Accantonati": on the list but out of the current shopping, ordered by
+    /// category; they come back when it is over.
+    #[serde(default)]
+    pub held: Vec<Product>,
+    /// Shoppings closed so far: when it grows, the shopping was just finished.
+    #[serde(default)]
+    pub sessions: i64,
     /// Things that stopped working (backup, Alexa...), shown at the top of the app.
     #[serde(default)]
     pub problems: Vec<String>,

@@ -1,10 +1,10 @@
 //! Background checks of the server (server only), at every change of the database
 //! and anyway every [`INTERVAL`]:
 //!
-//! - **shopping done**: when the list becomes empty, "Spesa finita..." is sent to
-//!   Telegram (it was the separate `telegram_bot` program, run by cron). The last
-//!   count is kept in `<data>/last_number.txt`, as before, so a restart does not
-//!   send the message again.
+//! - **shopping done**: when a shopping is closed (its last product taken, see
+//!   `db::take`; products on hold do not count), "Spesa finita..." is sent to
+//!   Telegram. The last closed shopping already notified is kept in
+//!   `<data>/last_session.txt`, so a restart does not send the message again.
 //! - **problems** ([`Problem`]): something that stopped working and needs a hand,
 //!   shown at the top of the app ([`problems`]) and sent once to Telegram, with
 //!   another message when it is fixed:
@@ -28,7 +28,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 
-use crate::db::{count_on_list, with_db};
+use crate::db::{closed_sessions, with_db};
 use crate::model::DAY;
 
 /// Longest pause between two checks (without changes to the database).
@@ -324,23 +324,40 @@ impl Checker {
     }
 }
 
-/// Sends "Spesa finita..." when the list becomes empty (same rules as the old
-/// `telegram_bot`: the count is compared with `last_number.txt`).
+/// Sends "Spesa finita..." when a shopping was closed since the last message.
 fn check_shopping_done(data_dir: &Path, telegram: &Telegram) -> anyhow::Result<()> {
-    let last_number_file = data_dir.join("last_number.txt");
-    let on_list = with_db(|conn| count_on_list(conn))?;
-    let last = std::fs::read_to_string(&last_number_file)
-        .ok()
-        .and_then(|s| s.trim().parse::<i64>().ok());
-    if last == Some(on_list) {
-        return Ok(());
+    let file = data_dir.join("last_session.txt");
+    let closed = with_db(|conn| closed_sessions(conn))?;
+    let notified = std::fs::read_to_string(&file).ok().and_then(|s| s.trim().parse::<i64>().ok());
+    match shopping_done(closed, notified) {
+        Done::Nothing => return Ok(()),
+        Done::Send => {
+            telegram.send(SHOPPING_DONE)?; // on error nothing is saved: retried next time
+            eprintln!("notify: shopping closed, \"{SHOPPING_DONE}\" sent to Telegram");
+        }
+        Done::Remember => {}
     }
-    if on_list == 0 {
-        telegram.send(SHOPPING_DONE)?; // on error the count is not saved: retried next time
-        eprintln!("notify: list empty, \"{SHOPPING_DONE}\" sent to Telegram");
+    std::fs::write(&file, closed.to_string()).with_context(|| format!("writing {}", file.display()))
+}
+
+#[derive(Debug, PartialEq)]
+enum Done {
+    Nothing,
+    /// Send "Spesa finita..." and remember `closed`.
+    Send,
+    /// Only remember `closed`: the first time (shoppings closed before are not
+    /// news), or the database was replaced by an older one.
+    Remember,
+}
+
+/// What to do, with `closed` shoppings closed and the last one notified.
+fn shopping_done(closed: i64, notified: Option<i64>) -> Done {
+    match notified {
+        None => Done::Remember,
+        Some(n) if closed > n => Done::Send,
+        Some(n) if closed < n => Done::Remember,
+        Some(_) => Done::Nothing,
     }
-    std::fs::write(&last_number_file, on_list.to_string())
-        .with_context(|| format!("writing {}", last_number_file.display()))
 }
 
 /// Tells Telegram about a new problem, or that the previous one is fixed.
@@ -429,6 +446,14 @@ mod tests {
         assert!(!checker.notified.contains_key(&Problem::Backup));
         assert!(!problems().iter().any(|p| p.starts_with("Backup dei database")));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn shopping_done_once_per_closed_shopping() {
+        assert_eq!(shopping_done(3, None), Done::Remember); // first run: no message
+        assert_eq!(shopping_done(3, Some(3)), Done::Nothing);
+        assert_eq!(shopping_done(4, Some(3)), Done::Send);
+        assert_eq!(shopping_done(1, Some(3)), Done::Remember); // older database
     }
 
     #[test]

@@ -79,6 +79,16 @@ cargo leptos build --release
   sparita del tutto, poi si chiude e il prodotto successivo sale. Quando prendi l'ultimo,
   coriandoli su tutto lo schermo e "Spesa finita! 🎉". Con "riduci movimento" attivo sul
   telefono la riga sfuma soltanto, senza coriandoli
+- **solo un tocco** (dito giù e su, senza muoverlo) fa l'azione della riga: trascinare o scorrere
+  non prende né rimette in lista niente
+- **trascinare a destra** il nome di un prodotto della lista lo **accantona**: il nome segue il
+  dito e diventa giallo quando basta; rilasciando prima torna al suo posto
+- **accantonare** un prodotto della lista: trascinandolo a destra, o tenendo premuta la riga e
+  scegliendo ⏸. Il prodotto
+  passa in "Accantonati · alla prossima spesa" (toccandolo torna subito nella spesa): resta da
+  comprare, ma non per questa spesa. Quando prendi l'ultimo prodotto non accantonato la spesa è
+  chiusa: parte "Spesa finita...", festa nell'app, e gli accantonati tornano in lista da soli.
+  Se un prodotto accantonato viene aggiunto di nuovo (dall'app o da Alexa), torna nella spesa
 - **tenere premuta una riga** (mezzo secondo) permette di rinominare il prodotto: Invio o ✓
   salva, Esc o ✕ annulla. Se il nome è già di un altro prodotto, compare un errore e non cambia
   niente. Scorrere la pagina non attiva la modifica
@@ -146,10 +156,12 @@ in `--site <dir>`, poi nella cartella `site` accanto all'eseguibile, poi in `tar
 
 ### Telegram e controllo dei backup
 
-Con `--telegram` il server manda "Spesa finita..." su Telegram quando la lista si svuota (prima lo
-faceva il programma separato `telegram_bot`, lanciato da cron). Legge `config.ini` nella
-cartella dei dati, come l'app Python, e usa `last_number.txt` per non mandare due volte lo stesso
-messaggio:
+Con `--telegram` il server manda "Spesa finita..." su Telegram quando una spesa è chiusa, cioè
+quando viene preso l'ultimo prodotto non accantonato (prima lo faceva il programma separato
+`telegram_bot`, lanciato da cron). Le spese chiuse sono contate nella tabella
+`shopping_sessions`; l'ultima già segnalata è in `last_session.txt` nella cartella dei dati, così
+un riavvio non manda di nuovo il messaggio (al primo avvio il file viene creato senza mandare
+niente). Legge `config.ini` nella cartella dei dati, come l'app Python:
 
 ```ini
 [DEFAULT]

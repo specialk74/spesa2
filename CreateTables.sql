@@ -24,6 +24,21 @@ CREATE TABLE postponed (
 	until INTEGER NOT NULL
 );
 
+-- "Accantonati": products on the list kept out of the current shopping; they come
+-- back when it is over (the last other product taken).
+DROP TABLE IF EXISTS on_hold;
+CREATE TABLE on_hold (
+	spesa_id INTEGER PRIMARY KEY,
+	since INTEGER NOT NULL
+);
+
+-- Shoppings closed (the list of the current shopping emptied): "Spesa finita...".
+DROP TABLE IF EXISTS shopping_sessions;
+CREATE TABLE shopping_sessions (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	closed_at INTEGER NOT NULL
+);
+
 -- Time (Unix seconds) at which the product was taken, also when the row
 -- is inserted by programs that do not set it (e.g. the old Python app).
 CREATE TRIGGER history_taken_at AFTER INSERT ON history

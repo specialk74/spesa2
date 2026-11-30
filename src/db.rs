@@ -34,6 +34,14 @@ CREATE TABLE IF NOT EXISTS postponed (
 	spesa_id INTEGER PRIMARY KEY,
 	until INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS on_hold (
+	spesa_id INTEGER PRIMARY KEY,
+	since INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS shopping_sessions (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	closed_at INTEGER NOT NULL
+);
 ";
 
 /// Fills `history.taken_at` on insert (see CreateTables.sql).
@@ -403,8 +411,15 @@ fn load_state_at(conn: &Connection, now: i64) -> rusqlite::Result<State> {
         catalog,
         list: products(
             conn,
-            "SELECT id, name, category, count FROM spesa WHERE toTake=1 ORDER BY category, name",
+            "SELECT id, name, category, count FROM spesa
+             WHERE toTake=1 AND id NOT IN (SELECT spesa_id FROM on_hold) ORDER BY category, name",
         )?,
+        held: products(
+            conn,
+            "SELECT id, name, category, count FROM spesa
+             WHERE toTake=1 AND id IN (SELECT spesa_id FROM on_hold) ORDER BY category, name",
+        )?,
+        sessions: closed_sessions(conn)?,
         problems: Vec::new(), // filled by api::get_state
     })
 }
@@ -418,9 +433,13 @@ pub fn postpone(conn: &Connection, id: i64, days: i64) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// Number of products on the shopping list.
+/// Number of products of the current shopping: on the list and not on hold.
 pub fn count_on_list(conn: &Connection) -> rusqlite::Result<i64> {
-    conn.query_row("SELECT COUNT(*) FROM spesa WHERE toTake=1", [], |r| r.get(0))
+    conn.query_row(
+        "SELECT COUNT(*) FROM spesa WHERE toTake=1 AND id NOT IN (SELECT spesa_id FROM on_hold)",
+        [],
+        |r| r.get(0),
+    )
 }
 
 /// Puts a product on the list by name, creating it if it does not exist.
@@ -433,10 +452,14 @@ pub fn add_product(conn: &Connection, name: &str, category: i64) -> rusqlite::Re
         .query_row("SELECT id FROM spesa WHERE name=?", [&name], |r| r.get(0))
         .optional()?;
     match existing {
-        Some(id) => conn.execute(
-            "UPDATE spesa SET toTake=1, category=?, count=count+1 WHERE id=?",
-            params![category, id],
-        )?,
+        Some(id) => {
+            // asked for again while on hold: it is wanted in this shopping
+            conn.execute("DELETE FROM on_hold WHERE spesa_id=?", [id])?;
+            conn.execute(
+                "UPDATE spesa SET toTake=1, category=?, count=count+1 WHERE id=?",
+                params![category, id],
+            )?
+        }
         None => conn.execute(
             "INSERT INTO spesa (name, quantity, category, count, toTake) VALUES (?, 0, ?, 0, 1)",
             params![name, category],
@@ -457,11 +480,15 @@ pub fn add_from_voice(conn: &mut Connection, name: &str) -> rusqlite::Result<()>
         .query_row("SELECT id FROM spesa WHERE name = ? COLLATE NOCASE", [&name], |r| r.get(0))
         .optional()?;
     match existing {
-        // counts as a purchase only if it was not already on the list
-        Some(id) => conn.execute(
-            "UPDATE spesa SET count = count + (toTake = 0), toTake = 1 WHERE id = ?",
-            [id],
-        )?,
+        // counts as a purchase only if it was not already on the list; asked for
+        // again while on hold: it is wanted in this shopping
+        Some(id) => {
+            conn.execute("DELETE FROM on_hold WHERE spesa_id=?", [id])?;
+            conn.execute(
+                "UPDATE spesa SET count = count + (toTake = 0), toTake = 1 WHERE id = ?",
+                [id],
+            )?
+        }
         None => conn.execute(
             "INSERT INTO spesa (name, quantity, category, count, toTake) VALUES (?, 0, 0, 0, 1)",
             [&name],
@@ -552,16 +579,53 @@ pub fn set_category(conn: &Connection, id: i64, category: i64) -> rusqlite::Resu
 
 /// Marks a product as bought, recording it in the history (kept for
 /// `HISTORY_DAYS` days) and clearing a "non ora" on it.
+///
+/// If it was the last product of the shopping (on the list and not on hold), the
+/// shopping is over: it is recorded in `shopping_sessions` ("Spesa finita..." is
+/// sent for it, see `notify`) and the products on hold come back on the list,
+/// for the next shopping.
 pub fn take(conn: &mut Connection, id: i64) -> rusqlite::Result<()> {
     let tx = conn.transaction()?;
-    tx.execute("UPDATE spesa SET toTake=0 WHERE id=?", [id])?;
+    let was_active = tx.execute(
+        "UPDATE spesa SET toTake=0 WHERE id=? AND toTake=1 AND id NOT IN (SELECT spesa_id FROM on_hold)",
+        [id],
+    )? > 0;
+    tx.execute("UPDATE spesa SET toTake=0 WHERE id=?", [id])?; // also if on hold (not from the UI)
     tx.execute("INSERT INTO history (spesa_id) VALUES (?)", [id])?;
     tx.execute("DELETE FROM postponed WHERE spesa_id=?", [id])?;
+    tx.execute("DELETE FROM on_hold WHERE spesa_id=?", [id])?;
     tx.execute(
         "DELETE FROM history WHERE taken_at < CAST(strftime('%s', 'now') AS INTEGER) - ?",
         [HISTORY_DAYS * DAY],
     )?;
+    if was_active && count_on_list(&tx)? == 0 {
+        tx.execute("INSERT INTO shopping_sessions (closed_at) VALUES (?)", [now()])?;
+        tx.execute("DELETE FROM on_hold", [])?;
+    }
     tx.commit()
+}
+
+/// "Accantona": the product stays on the list but out of the current shopping;
+/// it comes back when the shopping is over (see [`take`]). Only for products
+/// on the list.
+pub fn hold(conn: &Connection, id: i64) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT OR IGNORE INTO on_hold (spesa_id, since) SELECT id, ? FROM spesa WHERE id=? AND toTake=1",
+        params![now(), id],
+    )?;
+    Ok(())
+}
+
+/// Puts a product on hold back into the current shopping.
+pub fn unhold(conn: &Connection, id: i64) -> rusqlite::Result<()> {
+    conn.execute("DELETE FROM on_hold WHERE spesa_id=?", [id])?;
+    Ok(())
+}
+
+/// How many shoppings have been closed (it only grows): "Spesa finita..." is
+/// sent when it changes, and the app celebrates.
+pub fn closed_sessions(conn: &Connection) -> rusqlite::Result<i64> {
+    conn.query_row("SELECT COALESCE(MAX(id), 0) FROM shopping_sessions", [], |r| r.get(0))
 }
 
 // ---------------------------------------------------------------------------
@@ -671,6 +735,43 @@ mod tests {
         assert_eq!(count_on_list(&other).unwrap(), 1);
         drop((conn, other));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn on_hold_until_the_shopping_is_over() {
+        let mut conn = memory_db();
+        for (name, category) in [("Latte", 52), ("Pane", 35), ("Uova", 51)] {
+            add_product(&conn, name, category).unwrap();
+        }
+        let id = |name: &str| -> i64 {
+            conn.query_row("SELECT id FROM spesa WHERE name=?", [name], |r| r.get(0)).unwrap()
+        };
+        let (latte, pane, uova) = (id("Latte"), id("Pane"), id("Uova"));
+        hold(&conn, uova).unwrap();
+        hold(&conn, 999).unwrap(); // not a product: nothing
+        let state = load_state(&conn).unwrap();
+        assert_eq!(state.list.len(), 2);
+        assert_eq!(state.held.iter().map(|p| p.id).collect::<Vec<_>>(), vec![uova]);
+        assert_eq!(count_on_list(&conn).unwrap(), 2);
+
+        take(&mut conn, latte).unwrap();
+        assert_eq!(closed_sessions(&conn).unwrap(), 0); // Pane still to take
+        take(&mut conn, pane).unwrap();
+        // shopping over: one closed, Uova back on the list for the next one
+        let state = load_state(&conn).unwrap();
+        assert_eq!(state.sessions, 1);
+        assert!(state.held.is_empty());
+        assert_eq!(state.list.iter().map(|p| p.id).collect::<Vec<_>>(), vec![uova]);
+
+        // on hold and asked for again (app or Alexa): wanted now
+        hold(&conn, uova).unwrap();
+        add_from_voice(&mut conn, "uova").unwrap();
+        assert_eq!(count_on_list(&conn).unwrap(), 1);
+        // back from hold by hand, then the shopping closes again
+        hold(&conn, uova).unwrap();
+        unhold(&conn, uova).unwrap();
+        take(&mut conn, uova).unwrap();
+        assert_eq!(closed_sessions(&conn).unwrap(), 2);
     }
 
     #[test]

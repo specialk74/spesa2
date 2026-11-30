@@ -63,6 +63,18 @@ pub async fn rename_product(id: i64, name: String) -> Result<(), ServerFnError> 
     }
 }
 
+/// "Accantona": out of the current shopping, back on the list when it is over.
+#[server]
+pub async fn hold_product(id: i64) -> Result<(), ServerFnError> {
+    crate::db::run(move |conn| crate::db::hold(conn, id)).await
+}
+
+/// Puts a product on hold back into the current shopping.
+#[server]
+pub async fn unhold_product(id: i64) -> Result<(), ServerFnError> {
+    crate::db::run(move |conn| crate::db::unhold(conn, id)).await
+}
+
 /// Marks a product as bought.
 #[server]
 pub async fn take_product(id: i64) -> Result<(), ServerFnError> {

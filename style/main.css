@@ -2,6 +2,8 @@
 
 body {
 	font-size: 18px;
+	/* a name dragged to the right must not make the page scroll sideways */
+	overflow-x: clip;
 }
 
 .input-group .form-control,
@@ -48,11 +50,26 @@ body {
 	cursor: pointer;
 }
 
-/* Long press on a row renames the product: no text selection, no iOS menu */
+/* Long press on a row renames the product: no text selection, no iOS menu.
+   Vertical scrolling stays with the browser (pan-y); horizontal drags come to the
+   app: on the shopping list, dragging a name to the right puts it on hold. */
 .row-item > .row-btn {
 	-webkit-user-select: none;
 	user-select: none;
 	-webkit-touch-callout: none;
+	touch-action: pan-y;
+	transition: transform 200ms ease-out, background-color 150ms;
+}
+
+/* while the finger drags it, the name follows without delay */
+.row-item > .row-btn.dragging {
+	transition: background-color 150ms;
+}
+
+/* dragged far enough: released here, the product goes on hold */
+.row-item > .row-btn.name.swipe-ready {
+	background-color: #fff3cd;
+	border-color: #ffda6a;
 }
 
 .row-item > .name-edit {
@@ -120,6 +137,14 @@ body {
 	font-size: 16px;
 	line-height: 18px; /* as with the 12px font (12 × 1.5) */
 	color: var(--bs-gray-600);
+}
+
+/* "Accantonati": out of the current shopping, back when it is over */
+.row-item.held > .name {
+	background-color: transparent;
+	border-style: dashed;
+	font-style: italic;
+	opacity: 0.75;
 }
 
 .row-item.removed > .name {

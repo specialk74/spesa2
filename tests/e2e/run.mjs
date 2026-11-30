@@ -87,7 +87,10 @@ function resetDb(file) {
         CREATE TABLE IF NOT EXISTS history (id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT UNIQUE,
             spesa_id INTEGER NOT NULL, taken_at INTEGER);
         CREATE TABLE IF NOT EXISTS postponed (spesa_id INTEGER PRIMARY KEY, until INTEGER NOT NULL);
-        DELETE FROM spesa; DELETE FROM history; DELETE FROM postponed;`);
+        CREATE TABLE IF NOT EXISTS on_hold (spesa_id INTEGER PRIMARY KEY, since INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS shopping_sessions (id INTEGER PRIMARY KEY AUTOINCREMENT, closed_at INTEGER NOT NULL);
+        DELETE FROM spesa; DELETE FROM history; DELETE FROM postponed; DELETE FROM on_hold;
+        DELETE FROM shopping_sessions;`);
     const add = db.prepare('INSERT INTO spesa (id, name, quantity, category, count, toTake) VALUES (?, ?, 0, ?, ?, ?)');
     for (const p of PRODUCTS) add.run(...p);
     const buy = db.prepare('INSERT INTO history (spesa_id, taken_at) VALUES (?, ?)');
@@ -156,6 +159,18 @@ class Page {
         await this.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
     }
     async tap(text) { await this.touch(await this.rowCenter(text)); }
+    /** Finger down on the row, moved by (dx, dy) in small steps, then up. */
+    async drag(text, dx, dy = 0) {
+        const c = await this.rowCenter(text);
+        await this.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [c] });
+        for (let i = 1; i <= 8; i++) {
+            await sleep(16);
+            await this.send('Input.dispatchTouchEvent', { type: 'touchMove',
+                touchPoints: [{ x: c.x + (dx * i) / 8, y: c.y + (dy * i) / 8 }] });
+        }
+        await sleep(30);
+        await this.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    }
     async longPress(text) {
         await this.touch(await this.rowCenter(text), 750);
         await waitFor('rename field', () => this.eval(`!!document.querySelector('.name-edit')`));
@@ -285,6 +300,73 @@ const TESTS = {
         assert(!(await page.eval(`!!document.querySelector('.fx-done')`)), 'celebration while the row is still fading');
         await waitFor('"Spesa finita!"', () => page.eval(
             `(document.querySelector('.fx-done')?.textContent ?? '').includes('Spesa finita')`), 3000);
+    },
+
+    async 'lista: accantona, poi la spesa finita lo rimette in lista'(page, db) {
+        await page.longPress('Pomodorini');
+        await page.eval(`document.querySelector('.btn-hold').click()`);
+        await waitFor('notice "Accantonato: Pomodorini"', async () => (await page.notice()) === 'Accantonato: Pomodorini');
+        await waitFor('on hold in the database', () => one(db, 'SELECT COUNT(*) FROM on_hold WHERE spesa_id=4') === 1);
+        await waitFor('in "Accantonati"', () => page.eval(
+            `[...document.querySelectorAll('form.row-item.held')].some((r) => r.textContent.includes('Pomodorini'))`));
+        assert(one(db, 'SELECT toTake FROM spesa WHERE id=4') === 1, 'on hold must stay on the list');
+        for (const name of ['Ammorbidente', 'Pane']) { await page.tap(name); await sleep(900); }
+        assert(one(db, 'SELECT COUNT(*) FROM shopping_sessions') === 0, 'shopping closed too early');
+        await page.tap('Spinaci');
+        await waitFor('"Spesa finita!"', () => page.eval(
+            `(document.querySelector('.fx-done')?.textContent ?? '').includes('Spesa finita')`), 3000);
+        assert(one(db, 'SELECT COUNT(*) FROM shopping_sessions') === 1, 'shopping not closed');
+        assert(one(db, 'SELECT COUNT(*) FROM on_hold') === 0, 'still on hold after the shopping');
+        await waitFor('Pomodorini back on the list', () => page.eval(
+            `[...document.querySelectorAll('form.row-item:not(.removed):not(.held)')].some((r) =>
+                r.offsetHeight > 0 && r.textContent.includes('Pomodorini'))`));
+        assert(await page.eval(`document.querySelectorAll('form.row-item.held').length === 0`), '"Accantonati" not empty');
+    },
+
+    async 'lista: accantonato rimesso nella spesa, e Annulla'(page, db) {
+        await page.longPress('Pane');
+        await page.eval(`document.querySelector('.btn-hold').click()`);
+        await waitFor('in "Accantonati"', () => page.eval(
+            `[...document.querySelectorAll('form.row-item.held')].some((r) => r.textContent.includes('Pane'))`));
+        const c = await page.eval(`(() => { const b = [...document.querySelectorAll('form.row-item.held .row-btn')]
+            .find((b) => b.textContent.includes('Pane')); const r = b.getBoundingClientRect();
+            return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()`);
+        await page.touch(c);
+        await waitFor('notice "Di nuovo nella spesa: Pane"', async () => (await page.notice()) === 'Di nuovo nella spesa: Pane');
+        await waitFor('not on hold', () => one(db, 'SELECT COUNT(*) FROM on_hold') === 0);
+        await page.eval(`document.querySelector('.undo-btn').click()`);
+        await waitFor('on hold again', () => one(db, 'SELECT COUNT(*) FROM on_hold WHERE spesa_id=2') === 1);
+    },
+
+    async 'lista: trascinare a destra accantona (non prende)'(page, db) {
+        const history = one(db, 'SELECT COUNT(*) FROM history');
+        await page.drag('Pane', 150);
+        await waitFor('on hold', () => one(db, 'SELECT COUNT(*) FROM on_hold WHERE spesa_id=2') === 1);
+        await waitFor('notice "Accantonato: Pane"', async () => (await page.notice()) === 'Accantonato: Pane');
+        assert(one(db, 'SELECT toTake FROM spesa WHERE id=2') === 1, 'the swipe took the product');
+        assert(one(db, 'SELECT COUNT(*) FROM history') === history, 'history changed');
+        await waitFor('in "Accantonati"', () => page.eval(
+            `[...document.querySelectorAll('form.row-item.held')].some((r) => r.textContent.includes('Pane'))`));
+    },
+
+    async 'lista: trascinamenti corti o a sinistra non fanno niente'(page, db) {
+        await page.drag('Pane', 50);       // to the right, not far enough
+        await page.drag('Spinaci', -150);  // to the left
+        await page.drag('Pomodorini', 30, 120); // mostly down: a scroll
+        await sleep(800);
+        assert(one(db, 'SELECT COUNT(*) FROM on_hold') === 0, 'put on hold');
+        assert(one(db, 'SELECT COUNT(*) FROM spesa WHERE toTake=1') === 4, 'a product was taken');
+        await waitFor('names back in place', () => page.eval(
+            `[...document.querySelectorAll('.row-btn')].every((b) => !b.style.transform)`));
+        assert((await page.notice()) === '', 'notice shown');
+    },
+
+    async 'catalogo: trascinare non rimette in lista'(page, db) {
+        await page.drag('Latte', 150);
+        await sleep(800);
+        assert(one(db, 'SELECT toTake FROM spesa WHERE id=5') === 0, 'the swipe put it back on the list');
+        await page.tap('Latte'); // a tap still does
+        await waitFor('on the list', () => one(db, 'SELECT toTake FROM spesa WHERE id=5') === 1);
     },
 
     async 'catalogo: rimetti in lista e Annulla'(page, db) {
