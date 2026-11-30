@@ -37,6 +37,17 @@ struct Args {
     /// Only show the items of the Alexa shopping list (read-only) and exit
     #[arg(long, requires = "alexa")]
     alexa_check: bool,
+    /// Only list the Alexa devices of the account (to choose --alexa-announce) and exit
+    #[arg(long, requires = "alexa")]
+    alexa_devices: bool,
+    /// When a shopping is closed, also announce "La spesa è finita" on these Echo
+    /// devices: names as listed by --alexa-devices, separated by commas, or "*" for
+    /// all the Echo devices
+    #[arg(long, requires = "alexa")]
+    alexa_announce: Option<String>,
+    /// Announce this text on the --alexa-announce devices now, and exit (a test)
+    #[arg(long, requires = "alexa_announce")]
+    alexa_say: Option<String>,
     /// Seconds between two checks of the Alexa shopping list
     #[arg(long, default_value_t = 30)]
     alexa_interval: u64,
@@ -90,6 +101,31 @@ fn site_next_to_exe() -> Option<PathBuf> {
 async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
 
+    if args.alexa_devices {
+        let login = args.alexa.as_deref().expect("required by clap");
+        let devices = spesa::alexa::Alexa::load(login)?.devices().map_err(|e| anyhow::anyhow!("{e}"))?;
+        println!("Dispositivi Alexa ({}):", devices.len());
+        for d in devices {
+            println!(
+                "  {:<30} {:<8} {}{}",
+                d.name,
+                d.family,
+                if d.online { "online" } else { "offline" },
+                if d.speaks() { "" } else { "  (non fa annunci)" }
+            );
+        }
+        return Ok(());
+    }
+    if let Some(text) = &args.alexa_say {
+        let login = args.alexa.as_deref().expect("required by clap");
+        let names = args.alexa_announce.as_deref().expect("required by clap");
+        let mut alexa = spesa::alexa::Alexa::load(login)?;
+        let devices = spesa::alexa::select_devices(&mut alexa, names).map_err(|e| anyhow::anyhow!("{e}"))?;
+        alexa.announce(text, &devices).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let names: Vec<_> = devices.iter().map(|d| d.name.as_str()).collect();
+        println!("Annunciato su: {}", names.join(", "));
+        return Ok(());
+    }
     if args.alexa_check {
         let login = args.alexa.as_deref().expect("required by clap");
         let items = spesa::alexa::Alexa::load(login)?
@@ -130,10 +166,18 @@ async fn main() -> anyhow::Result<()> {
     if let Some(file) = &args.backup_status {
         println!("Backup:   {} (max {} h)", file.display(), args.backup_max_age);
     }
-    if telegram.is_some() || args.backup_status.is_some() {
+    let alexa_announce = match (&args.alexa, &args.alexa_announce) {
+        (Some(login), Some(names)) => {
+            println!("Annuncio: \"La spesa è finita\" su {names}");
+            Some((login.clone(), names.clone()))
+        }
+        _ => None,
+    };
+    if telegram.is_some() || alexa_announce.is_some() || args.backup_status.is_some() {
         let config = spesa::notify::Config {
             data_dir: args.path.clone(),
             telegram,
+            alexa_announce,
             backup_status: args.backup_status.clone(),
             backup_max_age: Duration::from_secs(args.backup_max_age * 3600),
         };

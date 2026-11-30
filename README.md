@@ -169,6 +169,21 @@ TELEGRAM_TOKEN = 123456:ABC...
 TELEGRAM_CHAT_ID = -100123456
 ```
 
+Con `--alexa-announce <Echo>` (insieme ad `--alexa`), quando la spesa è chiusa anche Alexa lo
+annuncia sugli Echo indicati. Il testo è `ALEXA_TEXT` in `config.ini` (es.
+`ALEXA_TEXT = La spesa è finita, grazie!`), letto a ogni annuncio: si cambia senza riavviare;
+senza, dice "La spesa è finita". Gli Echo: i nomi come li mostra `--alexa-devices`, separati da
+virgole, oppure `*` per tutti gli Echo. Usa lo stesso login della lista di Alexa e l'API delle
+routine dell'app Alexa (`alexa.amazon.<dominio>/api/behaviors/preview`, come Home Assistant):
+non è un'API ufficiale di Amazon e potrebbe cambiare; se l'annuncio fallisce lo dice il log,
+e il messaggio su Telegram parte comunque.
+
+```sh
+spesa --alexa alexa.json --alexa-devices                                   # elenca gli Echo
+spesa --alexa alexa.json --alexa-announce '*' --alexa-say "Prova"          # annuncio di prova
+spesa --path <cartella-dati> --alexa alexa.json --telegram --alexa-announce '*'
+```
+
 Con `--backup-status <file>` il server legge l'esito del backup notturno (il file di stato scritto
 da `tools/backup-db.sh`, vedi sotto). Se il backup è fallito, o l'ultimo riuscito è più vecchio di
 `--backup-max-age` ore (default 30: il backup notturno non parte più), l'app mostra un avviso

@@ -9,6 +9,10 @@
 //! (python library `aioamazondevices`), authenticated with the cookies obtained by
 //! `tools/alexa_login.py`. Expired cookies are renewed with the refresh token and
 //! saved back to the login file.
+//!
+//! The same login makes the Echo devices speak: [`Alexa::announce`] ("La spesa è
+//! finita", when a shopping is closed), with the "routines" API of the Alexa app
+//! (`alexa.amazon.<domain>/api/behaviors/preview`), as aioamazondevices does.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -57,6 +61,24 @@ pub struct Item {
     pub version: i64,
 }
 
+/// An Alexa device of the account (Echo, app...).
+#[derive(Debug, Clone)]
+pub struct Device {
+    pub name: String,
+    pub serial: String,
+    pub device_type: String,
+    /// e.g. ECHO, KNIGHT (Echo Show), ROOK (Echo Studio), VOX (app)
+    pub family: String,
+    pub online: bool,
+}
+
+impl Device {
+    /// Can speak an announcement (Echo devices, not the phone app or groups).
+    pub fn speaks(&self) -> bool {
+        matches!(self.family.as_str(), "ECHO" | "KNIGHT" | "ROOK" | "TABLET")
+    }
+}
+
 /// Client for the Alexa shopping list, logged in with the data of `tools/alexa_login.py`.
 pub struct Alexa {
     file: PathBuf,
@@ -64,6 +86,8 @@ pub struct Alexa {
     login: Value,
     /// Retail site, e.g. `https://www.amazon.it`.
     site: String,
+    /// Alexa app site, e.g. `https://alexa.amazon.it` (devices, announcements).
+    alexa_site: String,
     /// Amazon token service.
     api: String,
     language: String,
@@ -99,6 +123,7 @@ impl Alexa {
                 .unwrap_or("https://api.amazon.com")
                 .to_string(),
             language: language_for(&domain).to_string(),
+            alexa_site: format!("https://alexa.amazon.{domain}"),
             site,
             login,
             agent: ureq::Agent::config_builder()
@@ -144,6 +169,69 @@ impl Alexa {
     pub fn peek(&mut self) -> Result<Vec<Item>> {
         let list = self.find_shopping_list()?;
         self.items(&list)
+    }
+
+    /// Devices of the account.
+    pub fn devices(&mut self) -> Result<Vec<Device>> {
+        let resp = self.call("GET", &format!("{}/api/devices-v2/device?cached=true", self.alexa_site), None)?;
+        let text = |d: &Value, k: &str| d[k].as_str().unwrap_or_default().to_string();
+        Ok(resp["devices"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|d| Device {
+                name: text(d, "accountName"),
+                serial: text(d, "serialNumber"),
+                device_type: text(d, "deviceType"),
+                family: text(d, "deviceFamily"),
+                online: d["online"].as_bool().unwrap_or(false),
+            })
+            .collect())
+    }
+
+    /// Announces `text` on `devices`: the announcement chime, then Alexa says it.
+    pub fn announce(&mut self, text: &str, devices: &[Device]) -> Result<()> {
+        if devices.is_empty() {
+            return Ok(());
+        }
+        let customer = self.login["account_customer_id"]
+            .as_str()
+            .or_else(|| self.login["customer_info"]["user_id"].as_str())
+            .ok_or_else(|| AlexaError::Auth("missing account_customer_id".into()))?
+            .to_string();
+        let targets: Vec<Value> = devices
+            .iter()
+            .map(|d| json!({ "deviceSerialNumber": d.serial, "deviceTypeId": d.device_type }))
+            .collect();
+        let sequence = json!({
+            "@type": "com.amazon.alexa.behaviors.model.Sequence",
+            "startNode": {
+                "@type": "com.amazon.alexa.behaviors.model.OpaquePayloadOperationNode",
+                "type": "AlexaAnnouncement",
+                "operationPayload": {
+                    "customerId": customer,
+                    "expireAfter": "PT5S",
+                    "content": [{
+                        "locale": "",
+                        "display": { "title": "SpesaApp", "body": text },
+                        "speak": { "type": "text", "value": text },
+                    }],
+                    "target": { "customerId": customer, "devices": targets },
+                    "skillId": "amzn1.ask.1p.routines.messaging",
+                },
+            },
+        });
+        let body = json!({
+            "behaviorId": "PREVIEW",
+            "sequenceJson": sequence.to_string(),
+            "status": "ENABLED",
+        });
+        // the anti-CSRF cookie of alexa.amazon.* comes with the first answer
+        if !self.session_cookies.get(host_of(&self.alexa_site)).is_some_and(|c| c.contains_key("csrf")) {
+            self.devices()?;
+        }
+        self.call("POST", &format!("{}/api/behaviors/preview", self.alexa_site), Some(body))?;
+        Ok(())
     }
 
     fn find_shopping_list(&mut self) -> Result<String> {
@@ -210,6 +298,7 @@ impl Alexa {
             ("Accept-Charset", "utf-8".to_string()),
             ("User-Agent", USER_AGENT.to_string()),
             ("Accept-Language", self.language.clone()),
+            ("Accept", "application/json; charset=utf-8".to_string()),
             ("Cookie", self.cookie_header(&host)),
         ];
         let csrf = self.session_cookies.get(&host).and_then(|c| c.get("csrf")).cloned();
@@ -262,7 +351,8 @@ impl Alexa {
         let text = response.body_mut().read_to_string().unwrap_or_default();
         if std::env::var_os("SPESA_ALEXA_DEBUG").is_some() {
             let location = response.headers().get("location").and_then(|l| l.to_str().ok()).unwrap_or("");
-            eprintln!("alexa: {method} {url} -> {status} {location} [{} bytes]", text.len());
+            let title = text.split_once("<title>").and_then(|(_, t)| t.split_once("</title>")).map(|(t, _)| t.trim());
+            eprintln!("alexa: {method} {url} -> {status} {location} [{} bytes] {}", text.len(), title.unwrap_or(""));
         }
         match status {
             200..=299 if text.trim().is_empty() => Ok(Value::Null),
@@ -371,6 +461,24 @@ fn language_for(domain: &str) -> &'static str {
         "nl" => "nl-NL",
         _ => "en-US",
     }
+}
+
+/// The devices named in `names` (as listed by `--alexa-devices`, separated by
+/// commas, ignoring case), or all those that can speak if `names` is "*" (not a
+/// word: there may be a device group called "Tutti").
+pub fn select_devices(alexa: &mut Alexa, names: &str) -> Result<Vec<Device>> {
+    let all = alexa.devices()?;
+    if names.trim() == "*" {
+        return Ok(all.into_iter().filter(Device::speaks).collect());
+    }
+    let mut chosen = Vec::new();
+    for name in names.split(',').map(str::trim).filter(|n| !n.is_empty()) {
+        match all.iter().find(|d| d.name.eq_ignore_ascii_case(name)) {
+            Some(d) => chosen.push(d.clone()),
+            None => return Err(other(format!("dispositivo Alexa \"{name}\" non trovato (vedi --alexa-devices)"))),
+        }
+    }
+    Ok(chosen)
 }
 
 /// Starts the background synchronization: every `interval` the Alexa shopping

@@ -5,6 +5,9 @@
 //!   `db::take`; products on hold do not count), "Spesa finita..." is sent to
 //!   Telegram. The last closed shopping already notified is kept in
 //!   `<data>/last_session.txt`, so a restart does not send the message again.
+//!   With [`Config::alexa_announce`], Alexa also says it on the chosen Echo
+//!   devices: `ALEXA_TEXT` in `config.ini`, read at every announcement (no
+//!   restart needed), or "La spesa è finita".
 //! - **problems** ([`Problem`]): something that stopped working and needs a hand,
 //!   shown at the top of the app ([`problems`]) and sent once to Telegram, with
 //!   another message when it is fixed:
@@ -229,9 +232,12 @@ fn civil_from_days(z: i64) -> (i64, i64, i64) {
 
 /// What to check; `None` fields are skipped.
 pub struct Config {
-    /// Directory of `database.db` and `last_number.txt`.
+    /// Directory of `database.db` and `last_session.txt`.
     pub data_dir: PathBuf,
     pub telegram: Option<Telegram>,
+    /// Alexa login file and devices (see `alexa::select_devices`) that announce
+    /// the end of the shopping.
+    pub alexa_announce: Option<(PathBuf, String)>,
     /// Status file written by `tools/backup-db.sh`.
     pub backup_status: Option<PathBuf>,
     /// A backup older than this is a problem.
@@ -281,8 +287,8 @@ impl Checker {
     fn run(&mut self) {
         let config = &self.config;
         let mut errors = Vec::new();
-        if let Some(telegram) = &config.telegram
-            && let Err(e) = check_shopping_done(&config.data_dir, telegram)
+        if (config.telegram.is_some() || config.alexa_announce.is_some())
+            && let Err(e) = check_shopping_done(&config.data_dir, config.telegram.as_ref(), config.alexa_announce.as_ref())
         {
             errors.push(format!("shopping done: {e:#}"));
         }
@@ -324,20 +330,56 @@ impl Checker {
     }
 }
 
-/// Sends "Spesa finita..." when a shopping was closed since the last message.
-fn check_shopping_done(data_dir: &Path, telegram: &Telegram) -> anyhow::Result<()> {
+/// What Alexa says when the shopping is over, if `config.ini` has no `ALEXA_TEXT`.
+const SHOPPING_DONE_ALEXA: &str = "La spesa è finita";
+
+/// What Alexa says: `ALEXA_TEXT` in `<data>/config.ini` (read now, so it can be
+/// changed while the server runs), or [`SHOPPING_DONE_ALEXA`].
+fn alexa_text(data_dir: &Path) -> String {
+    std::fs::read_to_string(data_dir.join("config.ini"))
+        .ok()
+        .and_then(|ini| read_default_section(&ini).remove("ALEXA_TEXT"))
+        .filter(|t| !t.trim().is_empty())
+        .unwrap_or_else(|| SHOPPING_DONE_ALEXA.to_string())
+}
+
+/// Sends "Spesa finita..." when a shopping was closed since the last message, and
+/// has Alexa announce it.
+fn check_shopping_done(
+    data_dir: &Path,
+    telegram: Option<&Telegram>,
+    alexa: Option<&(PathBuf, String)>,
+) -> anyhow::Result<()> {
     let file = data_dir.join("last_session.txt");
     let closed = with_db(|conn| closed_sessions(conn))?;
     let notified = std::fs::read_to_string(&file).ok().and_then(|s| s.trim().parse::<i64>().ok());
     match shopping_done(closed, notified) {
         Done::Nothing => return Ok(()),
         Done::Send => {
-            telegram.send(SHOPPING_DONE)?; // on error nothing is saved: retried next time
-            eprintln!("notify: shopping closed, \"{SHOPPING_DONE}\" sent to Telegram");
+            if let Some(telegram) = telegram {
+                telegram.send(SHOPPING_DONE)?; // on error nothing is saved: retried next time
+                eprintln!("notify: shopping closed, \"{SHOPPING_DONE}\" sent to Telegram");
+            }
+            // Alexa: once, best effort (a failure is logged, Telegram is not retried for it)
+            if let Some((login, names)) = alexa {
+                let text = alexa_text(data_dir);
+                match announce(login, names, &text) {
+                    Ok(devices) => eprintln!("notify: \"{text}\" announced on {devices}"),
+                    Err(e) => eprintln!("notify: Alexa announcement failed: {e:#}"),
+                }
+            }
         }
         Done::Remember => {}
     }
     std::fs::write(&file, closed.to_string()).with_context(|| format!("writing {}", file.display()))
+}
+
+/// Announces `text` on the chosen Echo devices; returns their names.
+fn announce(login: &Path, names: &str, text: &str) -> anyhow::Result<String> {
+    let mut alexa = crate::alexa::Alexa::load(login)?;
+    let devices = crate::alexa::select_devices(&mut alexa, names).map_err(|e| anyhow::anyhow!("{e}"))?;
+    alexa.announce(text, &devices).map_err(|e| anyhow::anyhow!("{e}"))?;
+    Ok(devices.iter().map(|d| d.name.as_str()).collect::<Vec<_>>().join(", "))
 }
 
 #[derive(Debug, PartialEq)]
@@ -430,6 +472,7 @@ mod tests {
         let config = Config {
             data_dir: dir.clone(),
             telegram: None,
+            alexa_announce: None,
             backup_status: Some(status.clone()),
             backup_max_age: MAX_AGE,
         };
@@ -454,6 +497,18 @@ mod tests {
         assert_eq!(shopping_done(3, Some(3)), Done::Nothing);
         assert_eq!(shopping_done(4, Some(3)), Done::Send);
         assert_eq!(shopping_done(1, Some(3)), Done::Remember); // older database
+    }
+
+    #[test]
+    fn alexa_text_from_config_ini() {
+        let dir = std::env::temp_dir().join(format!("spesa-alexa-text-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(alexa_text(&dir), "La spesa è finita"); // no config.ini
+        std::fs::write(dir.join("config.ini"), "[DEFAULT]\nTELEGRAM_TOKEN = x\n").unwrap();
+        assert_eq!(alexa_text(&dir), "La spesa è finita"); // no ALEXA_TEXT
+        std::fs::write(dir.join("config.ini"), "[DEFAULT]\nALEXA_TEXT = Spesa fatta, grazie!\n").unwrap();
+        assert_eq!(alexa_text(&dir), "Spesa fatta, grazie!");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
