@@ -2,13 +2,17 @@
 # Ripristino dei database di SpesaApp dai backup di backup-db.sh, sul Raspberry Pi.
 #
 # Uso: ~/spesa-rs/restore-db.sh --list [NOME]
-#      ~/spesa-rs/restore-db.sh --test [NOME...]
+#      ~/spesa-rs/restore-db.sh --test [--status FILE] [NOME...]
 #      ~/spesa-rs/restore-db.sh NOME [AAAAMMGG-HHMM] [--yes]
 #
 #   --list   elenca i backup disponibili (in locale e su Google Drive)
 #   --test   prova di ripristino, senza toccare niente: scarica da Google Drive
 #            l'ultimo backup di ogni database (default: Spesa e Spesa2), lo
-#            scompatta, lo controlla e lo confronta con il database in uso
+#            scompatta, lo controlla e lo confronta con il database in uso; un
+#            backup su Drive più vecchio di $MAX_AGE_HOURS ore è un errore. Con
+#            --status scrive l'esito in FILE (come backup-db.sh): il server lo
+#            mostra in cima all'app se la prova fallisce o non gira più (cron
+#            settimanale, vedi README)
 #   NOME     ripristina quel database (Spesa o Spesa2) dal backup indicato
 #            (default: il più recente), preso dalla copia locale se c'è,
 #            altrimenti da Google Drive. Chiede conferma (salvo --yes); poi:
@@ -26,6 +30,7 @@
 #   RCLONE      programma rclone           (default: ~/spesa-rs/bin/rclone)
 #   DATA_ROOT   cartella dei database      (default: /home/pi)
 #   SAFETY_DIR  dove salvare il db attuale (default: ~/spesa-rs/backup)
+#   MAX_AGE_HOURS  età massima dell'ultimo backup su Drive per --test (default: 48)
 
 set -euo pipefail
 
@@ -35,6 +40,7 @@ REMOTE=${REMOTE:-gdrive:SpesaApp-backup}
 RCLONE=${RCLONE:-$DIR/bin/rclone}
 DATA_ROOT=${DATA_ROOT:-/home/pi}
 SAFETY_DIR=${SAFETY_DIR:-$DIR/backup}
+MAX_AGE_HOURS=${MAX_AGE_HOURS:-48}
 DEPLOY_MARK=$DIR/.deploy-in-corso
 
 usage() { sed -n '2,6p' "$0" | sed 's/^# \{0,1\}//'; exit 1; }
@@ -106,26 +112,60 @@ fi
 # --- --test --------------------------------------------------------------------
 if [[ ${1:-} == --test ]]; then
     shift
+    status_file=""
+    if [[ ${1:-} == --status ]]; then
+        [[ -n ${2:-} ]] || usage
+        status_file=$2; shift 2
+    fi
     names=("$@"); [[ ${#names[@]} -gt 0 ]] || names=(Spesa Spesa2)
-    failed=0
+    errors=()
+    error() { echo "  ERRORE: $*"; errors+=("$name: $*"); }
+    # the status file, read by the server: time, ok (1/0) and the errors
+    write_status() {
+        [[ -n $status_file ]] || return 0
+        local ok=1 message=""
+        if [[ ${#errors[@]} -gt 0 || $1 != 0 ]]; then
+            ok=0
+            message=$(IFS=';'; printf '%s' "${errors[*]:-errore sconosciuto}" | tr '\n' ' ')
+        fi
+        printf 'time=%s\nok=%s\nmessage=%s\n' "$(date +%s)" "$ok" "$message" > "$status_file.part" \
+            && mv "$status_file.part" "$status_file"
+    }
+    trap 'code=$?; write_status $code; cleanup' EXIT
     for name in "${names[@]}"; do
         echo "== $name =="
-        latest=$(remote_backups "$name" | tail -1)
+        if ! list=$(remote_backups "$name"); then
+            error "elenco dei backup su $REMOTE non riuscito (Drive non raggiungibile o accesso scaduto?)"; continue
+        fi
+        latest=$(tail -1 <<<"$list")
         if [[ -z $latest ]]; then
-            echo "  ERRORE: nessun backup di $name su $REMOTE"; failed=1; continue
+            error "nessun backup su $REMOTE"; continue
         fi
         if ! "$RCLONE" copyto "$REMOTE/$latest" "$work/$latest"; then
-            echo "  ERRORE: download di $latest fallito"; failed=1; continue
+            error "download di $latest fallito"; continue
         fi
-        if ! (unpack_and_check "$work/$latest" "$work/$name.db"); then failed=1; continue; fi
+        if ! out=$( (unpack_and_check "$work/$latest" "$work/$name.db") 2>&1 ); then
+            error "${out#ERRORE: }"; continue
+        fi
         echo "  ultimo backup su Google Drive: $latest ($(du -h "$work/$latest" | cut -f1 | tr -d ' ')), integro"
+        # NOME-AAAAMMGG-HHMM.db.gz: how old it is
+        stamp=${latest#"$name"-}; stamp=${stamp%.db.gz}
+        if taken=$(date -d "${stamp:0:8} ${stamp:9:2}:${stamp:11:2}" +%s 2>/dev/null); then
+            age=$(( ($(date +%s) - taken) / 3600 ))
+            if [[ $age -gt $MAX_AGE_HOURS ]]; then
+                error "l'ultimo backup su Drive ha $age ore (è $latest): i nuovi non arrivano?"
+            fi
+        fi
         echo "  nel backup: $(describe "$work/$name.db")"
         db=$DATA_ROOT/$name/database.db
-        [[ -f $db ]] && echo "  in uso:     $(describe "$db")"
+        if [[ -f $db ]]; then echo "  in uso:     $(describe "$db")"; fi
     done
-    [[ $failed == 0 ]] && echo "Prova riuscita: i backup si possono ripristinare." \
-        || echo "Prova NON riuscita."
-    exit $failed
+    if [[ ${#errors[@]} -eq 0 ]]; then
+        echo "Prova riuscita: i backup si possono ripristinare."
+        exit 0
+    fi
+    echo "Prova NON riuscita."
+    exit 1
 fi
 
 # --- ripristino ----------------------------------------------------------------

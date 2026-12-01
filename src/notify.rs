@@ -14,7 +14,13 @@
 //!   - database backup: `tools/backup-db.sh` writes the result of every run to a
 //!     status file; a failed backup, or no backup for too long, is a problem;
 //!   - Alexa: the synchronization reports its problems with [`set_problem`]
-//!     (see `alexa::spawn`).
+//!     (see `alexa::spawn`);
+//!   - restore drill: `restore-db.sh --test --status` (weekly, from cron) writes
+//!     a status file like the backup's, next to it; a failed drill, or none for
+//!     too long, is a problem. No file: the drill is not set up, nothing to say;
+//!   - automatic update: `install-release.sh` leaves `.release-fallita` next to
+//!     the program when a version failed and was rolled back. Shown in the app
+//!     only: the script itself has already told Telegram.
 //!
 //! Telegram is configured in `<data>/config.ini`, as for the Python app:
 //!
@@ -46,6 +52,8 @@ const SHOPPING_DONE: &str = "Spesa finita...";
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Problem {
     Backup,
+    RestoreTest,
+    Update,
     Alexa,
 }
 
@@ -53,10 +61,22 @@ impl Problem {
     fn label(self) -> &'static str {
         match self {
             Problem::Backup => "Backup dei database",
+            Problem::RestoreTest => "Prova di ripristino dei backup",
+            Problem::Update => "Aggiornamento automatico",
             Problem::Alexa => "Lista di Alexa",
         }
     }
+
+    /// Whether it is sent to Telegram too (not when someone else already did).
+    fn to_telegram(self) -> bool {
+        self != Problem::Update
+    }
 }
+
+/// A restore drill older than this is a problem: it runs every week.
+const RESTORE_TEST_MAX_AGE: Duration = Duration::from_secs(8 * 24 * 3600);
+/// Left by `install-release.sh` next to the program when a version failed.
+const UPDATE_FAILED_FILE: &str = ".release-fallita";
 
 /// Current problems.
 static PROBLEMS: Mutex<BTreeMap<Problem, String>> = Mutex::new(BTreeMap::new());
@@ -227,6 +247,32 @@ fn civil_from_days(z: i64) -> (i64, i64, i64) {
     (yoe + era * 400 + i64::from(m <= 2), m, d)
 }
 
+/// The problem of the restore drill, given its status file (`None`: not set up).
+fn restore_test_problem_at(status: Option<&str>, now: i64) -> Option<String> {
+    let status = status?;
+    let Some(status) = parse_status(status) else {
+        return Some("file di stato della prova illeggibile".into());
+    };
+    let when = describe_when(status.time);
+    if !status.ok {
+        let message = if status.message.is_empty() { "errore sconosciuto" } else { &status.message };
+        return Some(format!("prova fallita {when}: {message}"));
+    }
+    if now - status.time > RESTORE_TEST_MAX_AGE.as_secs() as i64 {
+        return Some(format!("ultima prova riuscita {when}: la prova settimanale non parte più?"));
+    }
+    None
+}
+
+/// The problem of the automatic update, given the content of `.release-fallita`.
+fn update_problem(failed: Option<&str>) -> Option<String> {
+    let version = failed?.trim();
+    let version = if version.is_empty() { "nuova" } else { version };
+    Some(format!(
+        "la versione {version} non si è installata ed è stata annullata (vedi auto-update.log sul server)"
+    ))
+}
+
 // ---------------------------------------------------------------------------
 // The checks
 
@@ -242,6 +288,19 @@ pub struct Config {
     pub backup_status: Option<PathBuf>,
     /// A backup older than this is a problem.
     pub backup_max_age: Duration,
+    /// Status file of the restore drill (`restore-db.sh --test --status`).
+    pub restore_test_status: Option<PathBuf>,
+    /// Directory of the program, where `install-release.sh` leaves
+    /// `.release-fallita`.
+    pub program_dir: Option<PathBuf>,
+}
+
+impl Config {
+    /// The status file of the restore drill: `db-restore-test.status` next to
+    /// the backup's.
+    pub fn restore_test_status_for(backup_status: &Path) -> PathBuf {
+        backup_status.with_file_name("db-restore-test.status")
+    }
 }
 
 /// Starts the checks: at every change of the database (`changes`, from
@@ -297,6 +356,15 @@ impl Checker {
             let problem = backup_problem_at(status.as_deref(), crate::db::now(), config.backup_max_age);
             set_problem(Problem::Backup, problem);
         }
+        if let Some(file) = &config.restore_test_status {
+            let status = std::fs::read_to_string(file).ok();
+            set_problem(Problem::RestoreTest, restore_test_problem_at(status.as_deref(), crate::db::now()));
+        }
+        if let Some(dir) = &config.program_dir {
+            let failed = std::fs::read_to_string(dir.join(UPDATE_FAILED_FILE)).ok();
+            set_problem(Problem::Update, update_problem(failed.as_deref()));
+        }
+
         // tell Telegram what changed since the last message
         let current = current_problems();
         let whats: std::collections::BTreeSet<Problem> =
@@ -415,6 +483,9 @@ fn notify_problem(
         (false, None) => return Ok(()),
     };
     eprintln!("notify: {text}");
+    if !what.to_telegram() {
+        return Ok(());
+    }
     match telegram {
         Some(telegram) => telegram.send(&text),
         None => Ok(()),
@@ -457,6 +528,26 @@ mod tests {
     }
 
     #[test]
+    fn restore_test_problems() {
+        let now = 1_764_400_000;
+        let ok = |t: i64| format!("time={t}\nok=1\nmessage=\n");
+        assert_eq!(restore_test_problem_at(None, now), None); // not set up
+        assert_eq!(restore_test_problem_at(Some(&ok(now - 7 * 24 * HOUR)), now), None);
+        assert!(restore_test_problem_at(Some(&ok(now - 9 * 24 * HOUR)), now).unwrap().contains("non parte più"));
+        let failed = format!("time={now}\nok=0\nmessage=Spesa: download fallito\n");
+        assert!(restore_test_problem_at(Some(&failed), now).unwrap().ends_with("Spesa: download fallito"));
+        assert!(restore_test_problem_at(Some("rotto"), now).unwrap().contains("illeggibile"));
+    }
+
+    #[test]
+    fn update_problems() {
+        assert_eq!(update_problem(None), None);
+        assert!(update_problem(Some("0.5.18\n")).unwrap().starts_with("la versione 0.5.18 non"));
+        assert!(update_problem(Some("")).unwrap().starts_with("la versione nuova non"));
+        assert!(!Problem::Update.to_telegram() && Problem::Backup.to_telegram());
+    }
+
+    #[test]
     fn problems_are_set_and_cleared() {
         set_problem(Problem::Alexa, Some("login non valido".into()));
         assert!(problems().contains(&"Lista di Alexa: login non valido".to_string()));
@@ -475,6 +566,8 @@ mod tests {
             alexa_announce: None,
             backup_status: Some(status.clone()),
             backup_max_age: MAX_AGE,
+            restore_test_status: Some(Config::restore_test_status_for(&status)),
+            program_dir: Some(dir.clone()),
         };
         let mut checker = Checker { config, notified: BTreeMap::new(), last_error: None };
         let now = crate::db::now();
@@ -488,6 +581,18 @@ mod tests {
         checker.run();
         assert!(!checker.notified.contains_key(&Problem::Backup));
         assert!(!problems().iter().any(|p| p.starts_with("Backup dei database")));
+
+        // a failed update: in the app, not to Telegram (install-release.sh did it)
+        std::fs::write(dir.join(UPDATE_FAILED_FILE), "0.5.99\n").unwrap();
+        checker.run();
+        assert!(problems().iter().any(|p| p.starts_with("Aggiornamento automatico: la versione 0.5.99")));
+        assert!(checker.notified.contains_key(&Problem::Update)); // "sent" = skipped, not retried
+        std::fs::remove_file(dir.join(UPDATE_FAILED_FILE)).unwrap();
+        // the restore drill: next to the backup status
+        std::fs::write(dir.join("db-restore-test.status"), format!("time={now}\nok=0\nmessage=x\n")).unwrap();
+        checker.run();
+        assert!(!problems().iter().any(|p| p.starts_with("Aggiornamento automatico")));
+        assert!(problems().iter().any(|p| p.starts_with("Prova di ripristino dei backup: prova fallita")));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

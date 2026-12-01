@@ -4,7 +4,7 @@
 
 use std::convert::Infallible;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use axum::Router;
@@ -57,7 +57,9 @@ struct Args {
     #[arg(long)]
     telegram: bool,
     /// Status file written by tools/backup-db.sh: a failed or missing backup is
-    /// shown at the top of the app (and sent to Telegram with --telegram)
+    /// shown at the top of the app (and sent to Telegram with --telegram). The
+    /// restore drill (tools/restore-db.sh --test --status) writes
+    /// db-restore-test.status next to it, checked the same way
     #[arg(long)]
     backup_status: Option<PathBuf>,
     /// Hours after which the last backup is too old (the nightly backup stopped)
@@ -180,6 +182,8 @@ async fn main() -> anyhow::Result<()> {
             alexa_announce,
             backup_status: args.backup_status.clone(),
             backup_max_age: Duration::from_secs(args.backup_max_age * 3600),
+            restore_test_status: args.backup_status.as_deref().map(spesa::notify::Config::restore_test_status_for),
+            program_dir: std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)),
         };
         spesa::notify::spawn(config, changes.clone());
     }

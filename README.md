@@ -193,7 +193,15 @@ il problema è risolto.
 Lo stesso avviso (nell'app e su Telegram) segnala anche i problemi della lista di Alexa: subito
 se il login non è più valido (va rifatto `tools/alexa_login.py`), dopo un'ora se la
 sincronizzazione fallisce per altri motivi (rete, risposte inattese di Amazon), così un breve
-disservizio non disturba.
+disservizio non disturba. E ancora:
+
+- **prova di ripristino**: con `--backup-status`, il server legge anche `db-restore-test.status`
+  nella stessa cartella, scritto da `restore-db.sh --test --status` (cron settimanale, vedi
+  "Backup dei database"). Avvisa se la prova è fallita o se l'ultima riuscita ha più di 8 giorni;
+  se il file non c'è (prova non impostata) non dice niente;
+- **aggiornamento automatico fallito**: se accanto al programma c'è `.release-fallita` (lasciato da
+  `install-release.sh` quando una versione non si installa e viene annullata). Solo nell'app: il
+  messaggio Telegram lo manda già lo script.
 
 "Spesa finita..." parte appena la lista si svuota (il server si accorge di ogni modifica al
 database appena succede, vedi "Aggiornamento automatico"); il file di stato del backup è controllato ogni 10 minuti (il
@@ -457,6 +465,15 @@ uso e chiede conferma. Poi ferma il servizio, salva il database attuale in
 `-shm`), riavvia e controlla che il servizio risponda; se non risponde rimette il database di
 prima. Nel frattempo l'aggiornamento automatico aspetta. **Si perdono le modifiche fatte dopo il
 backup.**
+
+**Prova di ripristino settimanale**: nel crontab del Pi, dopo il backup della domenica. Scarica
+l'ultimo backup di ogni database da Drive, lo controlla (anche che non abbia più di 48 ore) e
+scrive l'esito in `db-restore-test.status`, che il server mostra in cima all'app (e su Telegram)
+se qualcosa non va, per esempio se l'accesso di rclone a Google Drive è scaduto:
+
+```sh
+15 4 * * 0 RCLONE=$HOME/spesa-rs/bin/rclone $HOME/spesa-rs/restore-db.sh --test --status $HOME/spesa-rs/db-restore-test.status >> $HOME/spesa-rs/db-restore-test.log 2>&1
+```
 
 ## Differenze rispetto all'originale
 
