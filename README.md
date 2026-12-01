@@ -228,7 +228,8 @@ alto; senza, la barra mostra la versione di `Cargo.toml`.
 1. `clippy` (server e WASM, senza avvisi) e test
 2. frontend (`cargo leptos build --release`) e server per il Pi (`cargo zigbuild`, armv7 musl)
 3. pacchetto `spesa-<versione>-armv7-unknown-linux-musleabihf.tar.gz`: `spesa`, `init_db`,
-   `site/`, `tools/backup-db.sh`, più il suo `.sha256`
+   `site/`, gli script `tools/backup-db.sh`, `install-release.sh`, `prune-backups.sh` e
+   `restore-db.sh`, più il suo `.sha256`
 
 Anche i test dell'interfaccia (`tests/e2e/run.mjs`) girano nella pipeline, in Chrome: se uno
 fallisce non c'è release, e quindi niente arriva sul Pi.
@@ -440,14 +441,22 @@ Con `scope=drive.file` rclone vede solo i file che crea lui. Poi, nel crontab de
 30 3 * * * REMOTE=gdrive:SpesaApp-backup RCLONE=$HOME/spesa-rs/bin/rclone $HOME/spesa-rs/backup-db.sh Spesa=<cartella-dati>/database.db >> $HOME/spesa-rs/db-backup.log 2>&1
 ```
 
-**Ripristino** (da una copia locale o scaricata dalla cartella `SpesaApp-backup` di Drive):
+**Ripristino**: `tools/restore-db.sh` (sul Pi: `~/spesa-rs/restore-db.sh`, aggiornato come
+gli altri script).
 
 ```sh
-sudo systemctl stop spesa
-cp <cartella-dati>/database.db <cartella-dati>/database-prima-del-ripristino.db
-gunzip -c Spesa-AAAAMMGG-HHMM.db.gz > <cartella-dati>/database.db
-sudo systemctl start spesa
+~/spesa-rs/restore-db.sh --list Spesa          # i backup disponibili, in locale e su Drive
+~/spesa-rs/restore-db.sh --test                # prova: scarica l'ultimo backup da Drive e lo controlla
+~/spesa-rs/restore-db.sh Spesa                 # ripristina il più recente (chiede conferma)
+~/spesa-rs/restore-db.sh Spesa 20261201-0330   # ripristina quello indicato
 ```
+
+Il ripristino controlla il backup (integrità, tabelle), mostra cosa contiene accanto al database in
+uso e chiede conferma. Poi ferma il servizio, salva il database attuale in
+`~/spesa-rs/backup/db-NOME-prima-<ora>.db`, mette il backup al suo posto (cancellando `-wal` e
+`-shm`), riavvia e controlla che il servizio risponda; se non risponde rimette il database di
+prima. Nel frattempo l'aggiornamento automatico aspetta. **Si perdono le modifiche fatte dopo il
+backup.**
 
 ## Differenze rispetto all'originale
 

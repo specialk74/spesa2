@@ -168,7 +168,7 @@ async fn main() -> anyhow::Result<()> {
     }
     let alexa_announce = match (&args.alexa, &args.alexa_announce) {
         (Some(login), Some(names)) => {
-            println!("Annuncio: \"La spesa è finita\" su {names}");
+            println!("Annuncio: su {names} (testo: ALEXA_TEXT in config.ini)");
             Some((login.clone(), names.clone()))
         }
         _ => None,

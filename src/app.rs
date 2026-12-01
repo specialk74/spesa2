@@ -11,9 +11,9 @@ use leptos_router::path;
 
 use crate::icons::{IconCheck, IconClose, IconPause, IconPlus};
 use crate::api::{
-    add_product, get_state, hold_product, postpone_product, put_back, rename_product,
-    restore_product, set_category, take_product, unhold_product, unlist_product,
-    unpostpone_product,
+    add_product, get_state, hold_product, postpone_product, put_back, put_back_all,
+    rename_product, restore_product, set_category, take_product, unhold_product, unlist_all,
+    unlist_product, unpostpone_product,
 };
 use crate::model::{
     Product, Removed, State, Suggested, category_color, category_label, describe_ago,
@@ -159,7 +159,7 @@ struct Undo {
     serial: u64,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum UndoAction {
     /// Undo "taken".
     Restore(i64),
@@ -173,6 +173,8 @@ enum UndoAction {
     Unhold(i64),
     /// Undo "back from hold".
     Hold(i64),
+    /// Undo "tutti in lista": the products actually put on the list.
+    UnlistAll(Vec<i64>),
 }
 
 impl Ctx {
@@ -221,6 +223,7 @@ impl Ctx {
             UndoAction::Unpostpone(id) => self.mutate(unpostpone_product(id)),
             UndoAction::Unhold(id) => self.mutate(unhold_product(id)),
             UndoAction::Hold(id) => self.mutate(hold_product(id)),
+            UndoAction::UnlistAll(ids) => self.mutate(unlist_all(ids)),
         }
     }
 
@@ -399,6 +402,36 @@ fn loading() -> impl IntoView {
 fn CatalogPage() -> impl IntoView {
     let ctx = ctx();
     let suggested = move || ctx.loaded().suggested;
+    // "Tutti in lista" tapped: the section is hidden until the state is reloaded
+    // (then the products are on the list, no longer suggested) or it is undone
+    let all_added = RwSignal::new(false);
+    let add_all = move |_| {
+        let ids: Vec<i64> = suggested().iter().map(|s| s.product.id).collect();
+        all_added.set(true);
+        spawn_local(async move {
+            match put_back_all(ids).await {
+                Ok(added) => {
+                    ctx.error.set(None);
+                    let text = match added.len() {
+                        1 => "In lista: 1 prodotto".to_string(),
+                        n => format!("In lista: {n} prodotti"),
+                    };
+                    ctx.offer_undo(text, UndoAction::UnlistAll(added), all_added);
+                }
+                Err(e) => {
+                    all_added.set(false);
+                    ctx.error.set(Some(e.to_string()));
+                }
+            }
+            ctx.refresh.update(|n| *n += 1);
+        });
+    };
+    // new data (this tap's or another device's): the section shows what is
+    // still suggested
+    Effect::new(move |_| {
+        ctx.state.track();
+        all_added.set(false);
+    });
     // the suggested products are shown only once, at the top
     let rows = move || {
         let state = ctx.loaded();
@@ -414,11 +447,35 @@ fn CatalogPage() -> impl IntoView {
         <NewProductForm/>
         <hr/>
         <Transition fallback=loading>
-            {move || {
-                (!suggested().is_empty())
-                    .then(|| view! { <h2 class="section-title">"Da ricomprare"</h2> })
-            }}
-            <For each=suggested key=|s| s.clone() children=|s| view! { <SuggestedRow suggested=s/> }/>
+            <div class:d-none=all_added>
+                {move || {
+                    (!suggested().is_empty())
+                        .then(|| {
+                            view! {
+                                <div class="section-head">
+                                    <h2 class="section-title">"Da ricomprare"</h2>
+                                    {(suggested().len() > 1)
+                                        .then(|| {
+                                            view! {
+                                                <button
+                                                    class="btn btn-sm btn-outline-primary btn-add-all"
+                                                    type="button"
+                                                    on:click=add_all
+                                                >
+                                                    "Tutti in lista"
+                                                </button>
+                                            }
+                                        })}
+                                </div>
+                            }
+                        })
+                }}
+                <For
+                    each=suggested
+                    key=|s| s.clone()
+                    children=|s| view! { <SuggestedRow suggested=s/> }
+                />
+            </div>
             {move || {
                 (!suggested().is_empty())
                     .then(|| view! { <h2 class="section-title">"Altri prodotti"</h2> })

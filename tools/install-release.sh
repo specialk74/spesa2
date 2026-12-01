@@ -11,7 +11,7 @@
 #
 # Configurazione: update.env accanto a questo script (vedi README, "Aggiornamento
 # automatico"). The release package brings the newer copies of this script, of
-# prune-backups.sh and of backup-db.sh: they replace these after a good install.
+# prune-backups.sh, backup-db.sh and restore-db.sh: they replace these after a good install.
 
 set -euo pipefail
 
@@ -162,7 +162,7 @@ fi
 
 # --- good: the helper scripts of this release, cleanup ---------------------------
 rm -f "$FAILED_FILE"
-for f in backup-db.sh prune-backups.sh; do
+for f in backup-db.sh prune-backups.sh restore-db.sh; do
     [[ -f $new/tools/$f ]] && cp "$new/tools/$f" "$DIR/$f.new" && chmod 755 "$DIR/$f.new" && mv "$DIR/$f.new" "$DIR/$f"
 done
 bash "$DIR/prune-backups.sh" "$DIR" "$KEEP_BACKUPS" || log "pulizia dei backup non riuscita"

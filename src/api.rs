@@ -24,6 +24,19 @@ pub async fn put_back(id: i64, name: String, category: i64) -> Result<(), Server
     crate::db::run(move |conn| crate::db::put_back(conn, id, &name, category)).await
 }
 
+/// "Tutti in lista": puts the given catalog products on the list; returns
+/// those actually put on it, for undoing.
+#[server]
+pub async fn put_back_all(ids: Vec<i64>) -> Result<Vec<i64>, ServerFnError> {
+    crate::db::run(move |conn| crate::db::put_back_all(conn, &ids)).await
+}
+
+/// Undoes "tutti in lista".
+#[server]
+pub async fn unlist_all(ids: Vec<i64>) -> Result<(), ServerFnError> {
+    crate::db::run(move |conn| crate::db::unlist_all(conn, &ids)).await
+}
+
 /// Changes the category of a product.
 #[server]
 pub async fn set_category(id: i64, category: i64) -> Result<(), ServerFnError> {

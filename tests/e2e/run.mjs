@@ -380,6 +380,22 @@ const TESTS = {
         await waitFor('row visible again', () => page.rowVisible('Latte'));
     },
 
+    async 'catalogo: Tutti in lista e Annulla'(page, db) {
+        // "Uova" due too (bought every 5 days, last 7 days ago): two suggestions
+        for (const daysAgo of [22, 17, 12, 7]) query(db, 'INSERT INTO history (spesa_id, taken_at) VALUES (7, ?)', NOW - daysAgo * DAY);
+        await page.open(await page.eval('location.href'));
+        const before = JSON.stringify(query(db, 'SELECT id, count, toTake FROM spesa ORDER BY id'));
+        await waitFor('button "Tutti in lista"', () => page.eval(`!!document.querySelector('.btn-add-all')`));
+        await page.eval(`document.querySelector('.btn-add-all').click()`);
+        await waitFor('notice "In lista: 2 prodotti"', async () => (await page.notice()) === 'In lista: 2 prodotti');
+        await waitFor('both on the list', () => one(db, 'SELECT COUNT(*) FROM spesa WHERE id IN (7, 8) AND toTake=1') === 2);
+        await waitFor('section gone', () => page.eval(`!document.querySelector('.row-item.suggested')`));
+        await page.eval(`document.querySelector('.undo-btn').click()`);
+        await waitFor('back as before', () => JSON.stringify(query(db, 'SELECT id, count, toTake FROM spesa ORDER BY id')) === before);
+        await waitFor('suggestions visible again', () => page.eval(
+            `[...document.querySelectorAll('.row-item.suggested')].filter((r) => r.offsetHeight).length === 2`));
+    },
+
     async 'catalogo: Da ricomprare e suggerimenti'(page) {
         assert(await page.eval(`[...document.querySelectorAll('.row-item.suggested')].some((r) => r.textContent.includes('Caffè'))`),
             '"Caffè" not in "Da ricomprare"');

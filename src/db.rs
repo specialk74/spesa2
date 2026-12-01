@@ -544,6 +544,31 @@ pub fn unlist(conn: &Connection, id: i64, category: i64) -> rusqlite::Result<()>
     Ok(())
 }
 
+/// "Tutti in lista": puts the given catalog products on the list, each counted
+/// as asked for once more. Returns those actually put on it (the others were
+/// on the list already, or deleted), so that undoing touches only them.
+pub fn put_back_all(conn: &mut Connection, ids: &[i64]) -> rusqlite::Result<Vec<i64>> {
+    let tx = conn.transaction()?;
+    let mut added = Vec::new();
+    for &id in ids {
+        if tx.execute("UPDATE spesa SET toTake=1, count=count+1 WHERE id=? AND toTake=0", [id])? > 0 {
+            added.push(id);
+        }
+    }
+    tx.commit()?;
+    Ok(added)
+}
+
+/// Undoes [`put_back_all`]: the products leave the list without counting as a
+/// purchase. Those no longer on the list are left alone.
+pub fn unlist_all(conn: &mut Connection, ids: &[i64]) -> rusqlite::Result<()> {
+    let tx = conn.transaction()?;
+    for &id in ids {
+        tx.execute("UPDATE spesa SET toTake=0, count=MAX(count-1, 0) WHERE id=? AND toTake=1", [id])?;
+    }
+    tx.commit()
+}
+
 /// Undoes "non ora".
 pub fn unpostpone(conn: &Connection, id: i64) -> rusqlite::Result<()> {
     conn.execute("DELETE FROM postponed WHERE spesa_id=?", [id])?;
@@ -717,6 +742,31 @@ mod tests {
         unpostpone(&conn, id).unwrap();
         let left: i64 = conn.query_row("SELECT COUNT(*) FROM postponed", [], |r| r.get(0)).unwrap();
         assert_eq!(left, 0);
+    }
+
+    #[test]
+    fn all_on_the_list_and_undo() {
+        let mut conn = memory_db();
+        for name in ["Latte", "Pane", "Uova"] {
+            add_product(&conn, name, 1).unwrap();
+        }
+        let id = |conn: &Connection, name: &str| -> i64 {
+            conn.query_row("SELECT id FROM spesa WHERE name=?", [name], |r| r.get(0)).unwrap()
+        };
+        let (latte, pane, uova) = (id(&conn, "Latte"), id(&conn, "Pane"), id(&conn, "Uova"));
+        take(&mut conn, latte).unwrap();
+        take(&mut conn, pane).unwrap();
+        // "Uova" is still on the list: not added, and left alone by the undo
+        let rows = |conn: &Connection| -> Vec<(i64, i64)> {
+            let mut s = conn.prepare("SELECT toTake, count FROM spesa ORDER BY id").unwrap();
+            s.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect()
+        };
+        let before = rows(&conn);
+        let added = put_back_all(&mut conn, &[latte, pane, uova, 999]).unwrap();
+        assert_eq!(added, vec![latte, pane]);
+        assert_eq!(rows(&conn), vec![(1, 1), (1, 1), (1, 0)]);
+        unlist_all(&mut conn, &added).unwrap();
+        assert_eq!(rows(&conn), before);
     }
 
     #[test]

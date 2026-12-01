@@ -90,7 +90,7 @@ jobs:
           mkdir -p "dist/$pkg/tools"
           cp "target/$PI_TARGET/release/spesa" "target/$PI_TARGET/release/init_db" "dist/$pkg/"
           cp -r target/site "dist/$pkg/site"
-          cp tools/backup-db.sh tools/install-release.sh tools/prune-backups.sh "dist/$pkg/tools/"
+          cp tools/backup-db.sh tools/install-release.sh tools/prune-backups.sh tools/restore-db.sh "dist/$pkg/tools/"
           # the version must be inside the binary, as tools/deploy-rpi.sh checks
           grep -aqF "$SPESA_VERSION" "dist/$pkg/spesa"
           tar -C dist -czf "dist/$pkg.tar.gz" "$pkg"

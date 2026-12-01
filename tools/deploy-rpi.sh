@@ -159,11 +159,11 @@ MARKED=1
 
 step "Script di backup dei database e di aggiornamento automatico, rclone ($PI_DIR/bin)"
 scp -q -o BatchMode=yes "$BACKUP_SH" "$PI_HOST:$PI_DIR/backup-db.sh.new"
-scp -q -o BatchMode=yes tools/install-release.sh tools/prune-backups.sh "$PI_HOST:$PI_DIR/"
+scp -q -o BatchMode=yes tools/install-release.sh tools/prune-backups.sh tools/restore-db.sh "$PI_HOST:$PI_DIR/"
 remote "$PI_DIR" <<'EOF'
 set -euo pipefail
-cd "$1"; chmod 755 backup-db.sh.new install-release.sh prune-backups.sh && mv backup-db.sh.new backup-db.sh
-echo "  backup-db.sh, install-release.sh e prune-backups.sh aggiornati"
+cd "$1"; chmod 755 backup-db.sh.new install-release.sh prune-backups.sh restore-db.sh && mv backup-db.sh.new backup-db.sh
+echo "  backup-db.sh, install-release.sh, prune-backups.sh e restore-db.sh aggiornati"
 EOF
 if remote "$PI_DIR" <<<'test -x "$1/bin/rclone"'; then
     echo "  rclone già installato"

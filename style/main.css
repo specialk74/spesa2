@@ -368,3 +368,15 @@ body {
 		100% { opacity: 0; }
 	}
 }
+
+/* "Da ricomprare" with the "Tutti in lista" button on the right */
+.section-head {
+	display: flex;
+	align-items: flex-end;
+	justify-content: space-between;
+	gap: 0.5rem;
+}
+
+.section-head .btn-add-all {
+	margin: 0 0.5rem 0.5rem 0;
+}
