@@ -112,16 +112,32 @@ cp -r "$new/site" "$DIR/site.new"
 # to the SD card now, not 30 s later while the app is in use ("database is locked")
 sync
 
+# Waits until every server answers, up to $READY_TIMEOUT seconds: right after an
+# install the SD card can be slow for a while, and the server opens the database
+# before listening (it once took more than 4 s: v0.5.20 was rolled back for that).
+READY_TIMEOUT=${READY_TIMEOUT:-60}
+wait_ready() {
+    local p start=$SECONDS
+    sleep 1
+    for p in $PI_PORTS; do
+        until curl -s -m 5 -o /dev/null "http://127.0.0.1:$p/spesa"; do
+            (( SECONDS - start < READY_TIMEOUT )) || { log "  $p non risponde dopo $READY_TIMEOUT s"; return 0; }
+            sleep 1
+        done
+    done
+    (( SECONDS - start <= 3 )) || log "  i servizi rispondono dopo $(( SECONDS - start )) s"
+}
+
 swap_in() { # $1 program, $2 site
     cp -p "$1" "$DIR/spesa.tmp" && mv "$DIR/spesa.tmp" "$DIR/spesa"
     rm -rf "$DIR/site.old"; mv "$DIR/site" "$DIR/site.old" && cp -rp "$2" "$DIR/site" && rm -rf "$DIR/site.old"
     bash -c "$RESTART" 9>&- # without the lock: a server started here must not keep it
-    sleep 3
+    wait_ready
 }
 mv "$DIR/spesa.new" "$DIR/spesa"
 rm -rf "$DIR/site.old"; mv "$DIR/site" "$DIR/site.old" && mv "$DIR/site.new" "$DIR/site" && rm -rf "$DIR/site.old"
 bash -c "$RESTART" 9>&- # without the lock: a server started here must not keep it
-sleep 3
+wait_ready
 
 # --- verify (same checks as tools/deploy-rpi.sh) --------------------------------
 verify() { # $1 expected version, $2 md5 of spesa.css

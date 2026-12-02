@@ -212,7 +212,7 @@ echo "  fatto"
 
 # --- 4. Sostituzione e riavvio ------------------------------------------------
 step "Sostituisco i file$([[ $CSS_ONLY == 1 ]] && echo '' || echo " e riavvio: $PI_SERVICES")"
-remote "$PI_DIR" "$CSS_ONLY" "$PI_SERVICES" <<'EOF'
+remote "$PI_DIR" "$CSS_ONLY" "$PI_SERVICES" "$PI_PORTS" <<'EOF'
 set -euo pipefail
 cd "$1"
 test -f site.new/pkg/spesa.wasm
@@ -221,7 +221,16 @@ mv site site.old && mv site.new site && rm -rf site.old
 if [[ $2 == 0 ]]; then
     # shellcheck disable=SC2086
     sudo -n systemctl restart $3
-    sleep 3
+    # until they answer (max 60 s): after a copy the SD card can be slow, and the
+    # server opens the database before listening
+    start=$SECONDS; sleep 1
+    for p in $4; do
+        until curl -s -m 5 -o /dev/null "http://127.0.0.1:$p/spesa"; do
+            (( SECONDS - start < 60 )) || { echo "  $p non risponde dopo 60 s"; break; }
+            sleep 1
+        done
+    done
+    echo "  i servizi rispondono dopo $(( SECONDS - start )) s"
 fi
 EOF
 
