@@ -1,4 +1,11 @@
-/* SpesaApp — on top of Bootstrap 5. Compact layout for phones. */
+/* SpesaApp — on top of Bootstrap 5.3. Compact layout for phones. Light or dark
+   like the phone (data-bs-theme on <html>, set in src/app.rs): the colors below
+   are for the light theme, the dark one changes them at the end of the file. */
+
+:root {
+	/* how much of a category color is kept (the rest is white), see shown_color */
+	--cat-mix: 100%;
+}
 
 body {
 	font-size: 18px;
@@ -42,7 +49,7 @@ body {
 .row-item > .name {
 	white-space: normal;
 	overflow-wrap: anywhere;
-	background-color: var(--bs-gray-200);
+	background-color: var(--bs-secondary-bg); /* gray-200 in the light theme */
 }
 
 .row-item > .row-btn {
@@ -129,7 +136,7 @@ body {
 
 /* "Da ricomprare": how often and when it was last bought */
 .row-item.suggested > .name {
-	background-color: var(--bs-white);
+	background-color: var(--bs-body-bg);
 }
 
 .row-item.suggested .freq {
@@ -379,4 +386,52 @@ body {
 
 .section-head .btn-add-all {
 	margin: 0 0.5rem 0.5rem 0;
+}
+
+/* ------------------------------------------------------------------------
+   Dark theme */
+
+[data-bs-theme="dark"] {
+	--cat-mix: 45%;
+}
+
+[data-bs-theme="dark"] .row-item > .row-btn.name:active {
+	background-color: var(--bs-gray-700);
+}
+
+[data-bs-theme="dark"] .row-item.suggested > .name {
+	background-color: var(--bs-tertiary-bg);
+}
+
+[data-bs-theme="dark"] .row-item > .row-btn.name.swipe-ready {
+	background-color: rgba(255, 193, 7, 0.3);
+	border-color: #997404;
+}
+
+[data-bs-theme="dark"] .row-item.leaving > .row-btn.name,
+[data-bs-theme="dark"] .row-item.leaving > .row-btn.name:focus,
+[data-bs-theme="dark"] .row-item.leaving > .row-btn.name:active {
+	background-color: rgba(25, 135, 84, 0.45);
+	border-color: #198754;
+}
+
+[data-bs-theme="dark"] .section-title,
+[data-bs-theme="dark"] .row-item.suggested .freq,
+[data-bs-theme="dark"] .row-item.removed > .name,
+[data-bs-theme="dark"] .row-item.removed > .when,
+[data-bs-theme="dark"] .autocomplete-menu .hint {
+	color: var(--bs-gray-500);
+}
+
+/* the notice must stand out from the dark page */
+[data-bs-theme="dark"] .undo-notice {
+	background-color: var(--bs-gray-700);
+	box-shadow: 0 4px 16px rgba(0, 0, 0, 0.6);
+}
+
+
+/* the navbar (bg-dark) would be the same color as the page */
+[data-bs-theme="dark"] .navbar.bg-dark {
+	background-color: var(--bs-tertiary-bg) !important;
+	border-bottom: 1px solid var(--bs-border-color);
 }

@@ -7,13 +7,13 @@
 #
 #   --list   elenca i backup disponibili (in locale e su Google Drive)
 #   --test   prova di ripristino, senza toccare niente: scarica da Google Drive
-#            l'ultimo backup di ogni database (default: Spesa e Spesa2), lo
+#            l'ultimo backup di ogni database indicato (default: Spesa), lo
 #            scompatta, lo controlla e lo confronta con il database in uso; un
 #            backup su Drive più vecchio di $MAX_AGE_HOURS ore è un errore. Con
 #            --status scrive l'esito in FILE (come backup-db.sh): il server lo
 #            mostra in cima all'app se la prova fallisce o non gira più (cron
 #            settimanale, vedi README)
-#   NOME     ripristina quel database (Spesa o Spesa2) dal backup indicato
+#   NOME     ripristina quel database (es. Spesa) dal backup indicato
 #            (default: il più recente), preso dalla copia locale se c'è,
 #            altrimenti da Google Drive. Chiede conferma (salvo --yes); poi:
 #            ferma il servizio, salva il database attuale in
@@ -21,7 +21,7 @@
 #            posto, riavvia il servizio e controlla che risponda.
 #            Se qualcosa va storto rimette il database di prima.
 #
-# NOME è il nome usato da backup-db.sh (Spesa, Spesa2): il database è
+# NOME è il nome usato da backup-db.sh (es. Spesa): il database è
 # $DATA_ROOT/NOME/database.db e il servizio systemd è "nome" in minuscolo.
 #
 # Variabili (tutte facoltative):
@@ -99,7 +99,7 @@ answers() {  # the service answers on its port
 
 # --- --list --------------------------------------------------------------------
 if [[ ${1:-} == --list ]]; then
-    for name in ${2:-Spesa Spesa2}; do
+    for name in ${2:-Spesa}; do
         echo "== $name =="
         echo "In locale ($BACKUP_DIR):"
         local_backups "$name" | sed 's/^/  /'
@@ -117,7 +117,7 @@ if [[ ${1:-} == --test ]]; then
         [[ -n ${2:-} ]] || usage
         status_file=$2; shift 2
     fi
-    names=("$@"); [[ ${#names[@]} -gt 0 ]] || names=(Spesa Spesa2)
+    names=("$@"); [[ ${#names[@]} -gt 0 ]] || names=(Spesa)
     errors=()
     error() { echo "  ERRORE: $*"; errors+=("$name: $*"); }
     # the status file, read by the server: time, ok (1/0) and the errors
@@ -181,7 +181,7 @@ for arg in "$@"; do
 done
 service=$(tr '[:upper:]' '[:lower:]' <<<"$name")
 db=$DATA_ROOT/$name/database.db
-[[ -f $db ]] || die "$db non esiste: NOME è Spesa o Spesa2?"
+[[ -f $db ]] || die "$db non esiste: NOME è il nome dato a backup-db.sh (es. Spesa)?"
 systemctl cat "$service" >/dev/null 2>&1 || die "il servizio $service non esiste"
 port=$(port_of "$service")
 [[ -n $port ]] || die "porta del servizio $service non trovata"

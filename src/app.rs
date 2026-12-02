@@ -35,6 +35,18 @@ const UNDO_TIME: Duration = Duration::from_secs(5);
 /// How long a row must be pressed to rename the product.
 const LONG_PRESS: Duration = Duration::from_millis(500);
 
+/// Sets Bootstrap's `data-bs-theme` on `<html>` from the phone's light/dark
+/// setting, and follows it when it changes (e.g. automatically at sunset).
+const THEME_SCRIPT: &str = "(function(){var m=window.matchMedia('(prefers-color-scheme: dark)');\
+function set(){document.documentElement.setAttribute('data-bs-theme',m.matches?'dark':'light')}\
+set();m.addEventListener('change',set)})()";
+
+/// The color of a category as shown: as it is on a light background, lighter on a
+/// dark one (`--cat-mix` in style/main.css), so that dark blues stay readable.
+fn shown_color(color: &str) -> String {
+    format!("color-mix(in srgb, {color} var(--cat-mix, 100%), white)")
+}
+
 /// HTML document around the app.
 pub fn shell(options: LeptosOptions) -> impl IntoView {
     view! {
@@ -52,10 +64,13 @@ pub fn shell(options: LeptosOptions) -> impl IntoView {
                 <meta name="apple-mobile-web-app-capable" content="yes"/>
                 <meta name="apple-mobile-web-app-title" content="Spesa"/>
                 <meta name="apple-mobile-web-app-status-bar-style" content="black"/>
+                // light or dark like the phone, before anything is drawn (no flash)
+                <meta name="color-scheme" content="light dark"/>
+                <script inner_html=THEME_SCRIPT></script>
                 <link
                     rel="stylesheet"
-                    href="https://cdn.jsdelivr.net/npm/bootstrap@5.1.3/dist/css/bootstrap.min.css"
-                    integrity="sha384-1BmE4kWBq78iYhFldvKuhfTAU6auU8tT94WrHftjDbrCEXSU1oBoqyl2QvZ6jIW3"
+                    href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css"
+                    integrity="sha384-QWTKZyjpPEjISv5WaRU9OFeRpok6YctnYmDr5pNlyT2bRjXh0JMhjY6hW+ALEwIH"
                     crossorigin="anonymous"
                 />
                 <AutoReload options=options.clone()/>
@@ -835,7 +850,7 @@ fn HeldRow(product: Product) -> impl IntoView {
                 class="form-control name row-btn"
                 type="submit"
                 title="Rimetti nella spesa di adesso"
-                style:color=category_color(product.category)
+                style:color=shown_color(category_color(product.category))
             >
                 {product.name}
             </button>
@@ -944,7 +959,7 @@ fn RowName(
                         class:fw-bold=bold
                         type="submit"
                         title=title
-                        style:color=color
+                        style:color=color.map(shown_color)
                         class:dragging=dragging
                         class:swipe-ready=swipe_ready
                         style:transform=shift

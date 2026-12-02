@@ -5,7 +5,9 @@ con notifica Telegram quando la spesa è finita.
 
 Tutto è in Rust, anche l'interfaccia: le pagine sono componenti [Leptos](https://leptos.dev)
 generati sul server (SSR) e resi interattivi nel browser tramite WebAssembly.
-Niente jQuery né JavaScript scritto a mano; da fuori arriva solo il CSS di Bootstrap.
+Niente jQuery; l'unico JavaScript scritto a mano sono tre righe che scelgono il tema chiaro o
+scuro come il telefono (`THEME_SCRIPT` in `src/app.rs`, colori scuri in fondo a
+`style/main.css`). Da fuori arriva solo il CSS di Bootstrap 5.3.
 
 ## Struttura
 
@@ -65,7 +67,8 @@ cargo leptos build --release
   In cima, **"Da ricomprare"** propone i prodotti che è ora di ricomprare in base a quanto spesso li
   prendi: per ogni prodotto calcola l'intervallo tipico tra due acquisti (mediana degli ultimi 5) e lo
   propone dal 90% di quell'intervallo, con l'indicazione "ogni settimana · ultima volta 8 giorni fa".
-  Toccare la riga lo mette in lista; la **×** ("non ora") lo nasconde per un altro intervallo.
+  Toccare la riga lo mette in lista; la **×** ("non ora") lo nasconde per un altro intervallo;
+  **"Tutti in lista"** (con almeno due proposte) li mette in lista tutti insieme, con "Annulla".
   Servono almeno due acquisti registrati con l'ora per prodotto
 - `/spesa2`: la lista della spesa, raggruppata e colorata per categoria. In fondo, **"Tolti di
   recente"** mostra gli ultimi 20 prodotti tolti, dal più recente, con l'ora ("oggi 10:32").
