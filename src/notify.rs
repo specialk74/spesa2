@@ -2,7 +2,8 @@
 //! and anyway every [`INTERVAL`]:
 //!
 //! - **shopping done**: when a shopping is closed (its last product taken, see
-//!   `db::take`; products on hold do not count), "Spesa finita..." is sent to
+//!   `db::take`, or the last one put on hold, see `db::hold`; products on hold do
+//!   not count), "Spesa finita..." is sent to
 //!   Telegram. The last closed shopping already notified is kept in
 //!   `<data>/last_session.txt`, so a restart does not send the message again.
 //!   With [`Config::alexa_announce`], Alexa also says it on the chosen Echo

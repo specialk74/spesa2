@@ -91,6 +91,9 @@ cargo leptos build --release
   passa in "Accantonati · alla prossima spesa" (toccandolo torna subito nella spesa): resta da
   comprare, ma non per questa spesa. Quando prendi l'ultimo prodotto non accantonato la spesa è
   chiusa: parte "Spesa finita...", festa nell'app, e gli accantonati tornano in lista da soli.
+  Lo stesso se l'ultimo prodotto rimasto, invece di prenderlo, lo accantoni: la spesa è finita e
+  il resto è per la prossima (purché in questa spesa tu abbia preso almeno un prodotto: solo
+  accantonando, senza prendere niente, non si chiude nessuna spesa)
   Se un prodotto accantonato viene aggiunto di nuovo (dall'app o da Alexa), torna nella spesa
 - **tenere premuta una riga** (mezzo secondo) permette di rinominare il prodotto: Invio o ✓
   salva, Esc o ✕ annulla. Se il nome è già di un altro prodotto, compare un errore e non cambia

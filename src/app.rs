@@ -99,7 +99,8 @@ struct Ctx {
     undo: RwSignal<Option<Undo>>,
     /// Visual effects playing above the page (see [`Effects`]).
     fx: RwSignal<Vec<Fx>>,
-    /// A product was just taken here: if that closes the shopping, it is celebrated.
+    /// A product was just taken (or put on hold) here: if that closes the shopping,
+    /// it is celebrated.
     just_taken: StoredValue<bool>,
     /// Shoppings closed when last seen (`State::sessions`): when it grows, the
     /// shopping was just finished.
@@ -557,7 +558,7 @@ fn ListPage() -> impl IntoView {
         list.sort_by(|a, b| (a.category, &a.name).cmp(&(b.category, &b.name)));
         list
     });
-    // a shopping was closed by a product taken here (`State::sessions` grew):
+    // a shopping was closed by a product taken or put on hold here (`State::sessions` grew):
     // celebrate once the last row is gone. Not when it is closed elsewhere. The
     // products on hold come back on the list at the same time.
     Effect::new(move |_| {
@@ -783,6 +784,7 @@ fn ListRow(product: Product, list: Signal<Vec<Product>>) -> impl IntoView {
     let hold = Callback::new({
         let name = product.name.clone();
         move |()| {
+            ctx.just_taken.set_value(true); // the last one put on hold also closes the shopping
             ctx.mutate(hold_product(id));
             ctx.offer_undo(format!("Accantonato: {name}"), UndoAction::Unhold(id), done);
         }

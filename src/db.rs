@@ -624,21 +624,45 @@ pub fn take(conn: &mut Connection, id: i64) -> rusqlite::Result<()> {
         [HISTORY_DAYS * DAY],
     )?;
     if was_active && count_on_list(&tx)? == 0 {
-        tx.execute("INSERT INTO shopping_sessions (closed_at) VALUES (?)", [now()])?;
-        tx.execute("DELETE FROM on_hold", [])?;
+        close_shopping(&tx)?;
     }
     tx.commit()
+}
+
+/// The shopping is over: it is recorded in `shopping_sessions` ("Spesa finita..."
+/// is sent for it, see `notify`) and the products on hold come back on the list.
+fn close_shopping(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute("INSERT INTO shopping_sessions (closed_at) VALUES (?)", [now()])?;
+    conn.execute("DELETE FROM on_hold", [])?;
+    Ok(())
 }
 
 /// "Accantona": the product stays on the list but out of the current shopping;
 /// it comes back when the shopping is over (see [`take`]). Only for products
 /// on the list.
-pub fn hold(conn: &Connection, id: i64) -> rusqlite::Result<()> {
-    conn.execute(
+///
+/// If it was the last product of the shopping and something was taken since the
+/// last shopping closed, the shopping is over, as when the last product is taken
+/// (the rest is left for the next one). Only putting products on hold, without
+/// taking anything, closes nothing.
+pub fn hold(conn: &mut Connection, id: i64) -> rusqlite::Result<()> {
+    let tx = conn.transaction()?;
+    let held = tx.execute(
         "INSERT OR IGNORE INTO on_hold (spesa_id, since) SELECT id, ? FROM spesa WHERE id=? AND toTake=1",
         params![now(), id],
-    )?;
-    Ok(())
+    )? > 0;
+    if held && count_on_list(&tx)? == 0 {
+        let taken: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM history WHERE taken_at > \
+             COALESCE((SELECT MAX(closed_at) FROM shopping_sessions), 0))",
+            [],
+            |r| r.get(0),
+        )?;
+        if taken {
+            close_shopping(&tx)?;
+        }
+    }
+    tx.commit()
 }
 
 /// Puts a product on hold back into the current shopping.
@@ -797,8 +821,8 @@ mod tests {
             conn.query_row("SELECT id FROM spesa WHERE name=?", [name], |r| r.get(0)).unwrap()
         };
         let (latte, pane, uova) = (id("Latte"), id("Pane"), id("Uova"));
-        hold(&conn, uova).unwrap();
-        hold(&conn, 999).unwrap(); // not a product: nothing
+        hold(&mut conn, uova).unwrap();
+        hold(&mut conn, 999).unwrap(); // not a product: nothing
         let state = load_state(&conn).unwrap();
         assert_eq!(state.list.len(), 2);
         assert_eq!(state.held.iter().map(|p| p.id).collect::<Vec<_>>(), vec![uova]);
@@ -814,14 +838,53 @@ mod tests {
         assert_eq!(state.list.iter().map(|p| p.id).collect::<Vec<_>>(), vec![uova]);
 
         // on hold and asked for again (app or Alexa): wanted now
-        hold(&conn, uova).unwrap();
+        hold(&mut conn, uova).unwrap();
         add_from_voice(&mut conn, "uova").unwrap();
         assert_eq!(count_on_list(&conn).unwrap(), 1);
         // back from hold by hand, then the shopping closes again
-        hold(&conn, uova).unwrap();
+        hold(&mut conn, uova).unwrap();
         unhold(&conn, uova).unwrap();
         take(&mut conn, uova).unwrap();
         assert_eq!(closed_sessions(&conn).unwrap(), 2);
+    }
+
+    #[test]
+    fn holding_the_last_product_closes_the_shopping() {
+        let mut conn = memory_db();
+        for (name, category) in [("Pane", 35), ("Uova", 51), ("Latte", 52)] {
+            add_product(&conn, name, category).unwrap();
+        }
+        let id = |c: &Connection, name: &str| -> i64 {
+            c.query_row("SELECT id FROM spesa WHERE name=?", [name], |r| r.get(0)).unwrap()
+        };
+        let (pane, uova, latte) = (id(&conn, "Pane"), id(&conn, "Uova"), id(&conn, "Latte"));
+
+        // only put on hold, nothing taken: no shopping to close
+        hold(&mut conn, latte).unwrap();
+        unhold(&conn, latte).unwrap();
+        hold(&mut conn, pane).unwrap();
+        hold(&mut conn, uova).unwrap();
+        hold(&mut conn, latte).unwrap();
+        assert_eq!(closed_sessions(&conn).unwrap(), 0);
+        for p in [pane, uova, latte] {
+            unhold(&conn, p).unwrap();
+        }
+
+        // Pane taken, Uova on hold, then the last one (Latte) on hold too: over
+        take(&mut conn, pane).unwrap();
+        hold(&mut conn, uova).unwrap();
+        assert_eq!(closed_sessions(&conn).unwrap(), 0); // Latte still to take
+        hold(&mut conn, latte).unwrap();
+        let state = load_state(&conn).unwrap();
+        assert_eq!(state.sessions, 1);
+        assert!(state.held.is_empty());
+        assert_eq!(state.list.len(), 2, "Uova and Latte back on the list for the next shopping");
+
+        // next shopping: putting them on hold again, without taking anything, closes nothing
+        // (Pane was taken in the shopping already closed, in the same second it closed)
+        hold(&mut conn, uova).unwrap();
+        hold(&mut conn, latte).unwrap();
+        assert_eq!(closed_sessions(&conn).unwrap(), 1);
     }
 
     #[test]
