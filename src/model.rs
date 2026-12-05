@@ -21,6 +21,19 @@ pub struct Removed {
     pub when: String,
 }
 
+/// An entry of the log of the list (`/registro`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct LogEntry {
+    pub id: i64,
+    /// When, already formatted ("oggi 10:32").
+    pub when: String,
+    pub product: String,
+    /// "messo in lista", "preso"...
+    pub action: String,
+    /// "app", "Alexa", "Tutti in lista", "Annulla".
+    pub source: String,
+}
+
 /// A product it is time to buy again, judging from when it was bought before.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Suggested {

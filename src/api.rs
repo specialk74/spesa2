@@ -12,6 +12,12 @@ pub async fn get_state() -> Result<State, ServerFnError> {
     Ok(state)
 }
 
+/// The log of the list, newest first (the last month).
+#[server]
+pub async fn get_log() -> Result<Vec<crate::model::LogEntry>, ServerFnError> {
+    crate::db::run(|conn| crate::db::load_log(conn)).await
+}
+
 /// Puts a product on the list by name (creating it if new).
 #[server]
 pub async fn add_product(name: String, category: i64) -> Result<(), ServerFnError> {

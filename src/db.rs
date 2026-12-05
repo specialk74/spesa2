@@ -10,7 +10,7 @@ use unicode_normalization::UnicodeNormalization;
 
 use std::collections::{BTreeMap, HashSet};
 
-use crate::model::{DAY, Product, Removed, State, Suggested, is_due, usual_interval};
+use crate::model::{DAY, LogEntry, Product, Removed, State, Suggested, is_due, usual_interval};
 
 /// Full schema (drops and recreates the tables), used by `init_db`.
 pub const CREATE_TABLES: &str = include_str!("../CreateTables.sql");
@@ -42,7 +42,96 @@ CREATE TABLE IF NOT EXISTS shopping_sessions (
 	id INTEGER PRIMARY KEY AUTOINCREMENT,
 	closed_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS log (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	at INTEGER NOT NULL,
+	product TEXT NOT NULL,
+	action TEXT NOT NULL,
+	source TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS log_at ON log (at);
 ";
+
+/// Days the log of the list ([`log`]) is kept: older entries are deleted.
+pub const LOG_DAYS: i64 = 30;
+
+/// What happened to a product, in the log ([`log`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    /// Put on the list (from the app, Alexa, "Tutti in lista").
+    Listed,
+    /// Taken (bought).
+    Taken,
+    /// Back on the list: "preso" undone.
+    Relisted,
+    /// Off the list without being bought: "in lista" undone.
+    Unlisted,
+    /// Deleted from the catalog.
+    Deleted,
+}
+
+impl Action {
+    pub fn label(self) -> &'static str {
+        match self {
+            Action::Listed => "messo in lista",
+            Action::Taken => "preso",
+            Action::Relisted => "rimesso in lista",
+            Action::Unlisted => "tolto dalla lista",
+            Action::Deleted => "eliminato",
+        }
+    }
+}
+
+/// Who did it, in the log ([`log`]).
+pub const FROM_APP: &str = "app";
+pub const FROM_ALEXA: &str = "Alexa";
+pub const FROM_ALL: &str = "Tutti in lista";
+pub const FROM_UNDO: &str = "Annulla";
+
+/// Records in the log what happened to product `id` (by name, so that the entry
+/// stays readable after a rename or a delete), also on the server's output, and
+/// deletes the entries older than [`LOG_DAYS`]: the log never grows past a month.
+pub fn log(conn: &Connection, id: i64, action: Action, source: &str) -> rusqlite::Result<()> {
+    let at = now();
+    let name: Option<String> =
+        conn.query_row("SELECT name FROM spesa WHERE id=?", [id], |r| r.get(0)).optional()?;
+    let Some(name) = name else { return Ok(()) };
+    conn.execute(
+        "INSERT INTO log (at, product, action, source) VALUES (?, ?, ?, ?)",
+        params![at, name, action.label(), source],
+    )?;
+    conn.execute("DELETE FROM log WHERE at < ?", [at - LOG_DAYS * DAY])?;
+    #[cfg(not(test))]
+    eprintln!("lista: {name}: {} ({source})", action.label());
+    Ok(())
+}
+
+/// The log of the list, newest first, with a human-readable local time.
+pub fn load_log(conn: &Connection) -> rusqlite::Result<Vec<LogEntry>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT id, {}, product, action, source FROM log ORDER BY id DESC",
+        when_sql("at")
+    ))?;
+    stmt.query_map([], |r| {
+        Ok(LogEntry { id: r.get(0)?, when: r.get(1)?, product: r.get(2)?, action: r.get(3)?, source: r.get(4)? })
+    })?
+    .collect()
+}
+
+/// SQL turning the Unix time in `column` into "oggi 10:32", "ieri 18:05" or
+/// "18/11 09:15" (local time); '' if it is NULL.
+fn when_sql(column: &str) -> String {
+    format!(
+        "CASE
+           WHEN {column} IS NULL THEN ''
+           WHEN date({column}, 'unixepoch', 'localtime') = date('now', 'localtime')
+             THEN 'oggi ' || strftime('%H:%M', {column}, 'unixepoch', 'localtime')
+           WHEN date({column}, 'unixepoch', 'localtime') = date('now', 'localtime', '-1 day')
+             THEN 'ieri ' || strftime('%H:%M', {column}, 'unixepoch', 'localtime')
+           ELSE strftime('%d/%m %H:%M', {column}, 'unixepoch', 'localtime')
+         END"
+    )
+}
 
 /// Fills `history.taken_at` on insert (see CreateTables.sql).
 const TAKEN_AT_TRIGGER: &str = "
@@ -331,23 +420,16 @@ fn products(conn: &Connection, sql: &str) -> rusqlite::Result<Vec<Product>> {
 /// Products taken most recently (and not back on the list), newest first,
 /// with a human-readable local time ("oggi 10:32", "ieri 18:05", "18/11 09:15").
 fn recently_removed(conn: &Connection) -> rusqlite::Result<Vec<Removed>> {
-    let mut stmt = conn.prepare(
-        "SELECT s.id, s.name, s.category, s.count,
-            CASE
-              WHEN h.taken_at IS NULL THEN ''
-              WHEN date(h.taken_at, 'unixepoch', 'localtime') = date('now', 'localtime')
-                THEN 'oggi ' || strftime('%H:%M', h.taken_at, 'unixepoch', 'localtime')
-              WHEN date(h.taken_at, 'unixepoch', 'localtime') = date('now', 'localtime', '-1 day')
-                THEN 'ieri ' || strftime('%H:%M', h.taken_at, 'unixepoch', 'localtime')
-              ELSE strftime('%d/%m %H:%M', h.taken_at, 'unixepoch', 'localtime')
-            END
+    let mut stmt = conn.prepare(&format!(
+        "SELECT s.id, s.name, s.category, s.count, {}
          FROM (SELECT spesa_id, MAX(id) AS last FROM history GROUP BY spesa_id) AS latest
          JOIN history AS h ON h.id = latest.last
          JOIN spesa AS s ON s.id = latest.spesa_id
          WHERE s.toTake = 0
          ORDER BY h.id DESC
          LIMIT ?",
-    )?;
+        when_sql("h.taken_at")
+    ))?;
     stmt.query_map([RECENTLY_REMOVED], |r| {
         Ok(Removed { product: product_from_row(r)?, when: r.get(4)? })
     })?
@@ -451,21 +533,37 @@ pub fn add_product(conn: &Connection, name: &str, category: i64) -> rusqlite::Re
     let existing: Option<i64> = conn
         .query_row("SELECT id FROM spesa WHERE name=?", [&name], |r| r.get(0))
         .optional()?;
-    match existing {
+    let listed = match existing {
         Some(id) => {
+            let was_listed = on_list(conn, id)?;
             // asked for again while on hold: it is wanted in this shopping
             conn.execute("DELETE FROM on_hold WHERE spesa_id=?", [id])?;
             conn.execute(
                 "UPDATE spesa SET toTake=1, category=?, count=count+1 WHERE id=?",
                 params![category, id],
-            )?
+            )?;
+            (!was_listed).then_some(id)
         }
-        None => conn.execute(
-            "INSERT INTO spesa (name, quantity, category, count, toTake) VALUES (?, 0, ?, 0, 1)",
-            params![name, category],
-        )?,
+        None => {
+            conn.execute(
+                "INSERT INTO spesa (name, quantity, category, count, toTake) VALUES (?, 0, ?, 0, 1)",
+                params![name, category],
+            )?;
+            Some(conn.last_insert_rowid())
+        }
     };
+    if let Some(id) = listed {
+        log(conn, id, Action::Listed, FROM_APP)?;
+    }
     Ok(())
+}
+
+/// Is product `id` on the list (to take)?
+fn on_list(conn: &Connection, id: i64) -> rusqlite::Result<bool> {
+    Ok(conn
+        .query_row("SELECT toTake FROM spesa WHERE id=?", [id], |r| r.get::<_, bool>(0))
+        .optional()?
+        .unwrap_or(false))
 }
 
 /// Puts a product on the list from a voice assistant, which gives only a name
@@ -479,21 +577,29 @@ pub fn add_from_voice(conn: &mut Connection, name: &str) -> rusqlite::Result<()>
     let existing: Option<i64> = conn
         .query_row("SELECT id FROM spesa WHERE name = ? COLLATE NOCASE", [&name], |r| r.get(0))
         .optional()?;
-    match existing {
+    let listed = match existing {
         // counts as a purchase only if it was not already on the list; asked for
         // again while on hold: it is wanted in this shopping
         Some(id) => {
+            let was_listed = on_list(conn, id)?;
             conn.execute("DELETE FROM on_hold WHERE spesa_id=?", [id])?;
             conn.execute(
                 "UPDATE spesa SET count = count + (toTake = 0), toTake = 1 WHERE id = ?",
                 [id],
-            )?
+            )?;
+            (!was_listed).then_some(id)
         }
-        None => conn.execute(
-            "INSERT INTO spesa (name, quantity, category, count, toTake) VALUES (?, 0, 0, 0, 1)",
-            [&name],
-        )?,
+        None => {
+            conn.execute(
+                "INSERT INTO spesa (name, quantity, category, count, toTake) VALUES (?, 0, 0, 0, 1)",
+                [&name],
+            )?;
+            Some(conn.last_insert_rowid())
+        }
     };
+    if let Some(id) = listed {
+        log(conn, id, Action::Listed, FROM_ALEXA)?;
+    }
     Ok(())
 }
 
@@ -510,12 +616,17 @@ fn capitalize(s: &str) -> String {
 pub fn put_back(conn: &Connection, id: i64, name: &str, category: i64) -> rusqlite::Result<()> {
     let name = normalize_name(name);
     if name.is_empty() {
+        log(conn, id, Action::Deleted, FROM_APP)?;
         conn.execute("DELETE FROM spesa WHERE id=?", [id])?;
     } else {
+        let was_listed = on_list(conn, id)?;
         conn.execute(
             "UPDATE spesa SET toTake=1, name=?, category=?, count=count+1 WHERE id=?",
             params![name, category, id],
         )?;
+        if !was_listed {
+            log(conn, id, Action::Listed, FROM_APP)?;
+        }
     }
     Ok(())
 }
@@ -529,6 +640,7 @@ pub fn restore(conn: &mut Connection, id: i64) -> rusqlite::Result<()> {
             "DELETE FROM history WHERE id = (SELECT MAX(id) FROM history WHERE spesa_id=?)",
             [id],
         )?;
+        log(&tx, id, Action::Relisted, FROM_UNDO)?;
     }
     tx.commit()
 }
@@ -537,10 +649,13 @@ pub fn restore(conn: &mut Connection, id: i64) -> rusqlite::Result<()> {
 /// as a purchase, and gets back its previous category. Does nothing if it is no
 /// longer on the list.
 pub fn unlist(conn: &Connection, id: i64, category: i64) -> rusqlite::Result<()> {
-    conn.execute(
+    if conn.execute(
         "UPDATE spesa SET toTake=0, count=MAX(count-1, 0), category=? WHERE id=? AND toTake=1",
         params![category, id],
-    )?;
+    )? > 0
+    {
+        log(conn, id, Action::Unlisted, FROM_UNDO)?;
+    }
     Ok(())
 }
 
@@ -552,6 +667,7 @@ pub fn put_back_all(conn: &mut Connection, ids: &[i64]) -> rusqlite::Result<Vec<
     let mut added = Vec::new();
     for &id in ids {
         if tx.execute("UPDATE spesa SET toTake=1, count=count+1 WHERE id=? AND toTake=0", [id])? > 0 {
+            log(&tx, id, Action::Listed, FROM_ALL)?;
             added.push(id);
         }
     }
@@ -564,7 +680,9 @@ pub fn put_back_all(conn: &mut Connection, ids: &[i64]) -> rusqlite::Result<Vec<
 pub fn unlist_all(conn: &mut Connection, ids: &[i64]) -> rusqlite::Result<()> {
     let tx = conn.transaction()?;
     for &id in ids {
-        tx.execute("UPDATE spesa SET toTake=0, count=MAX(count-1, 0) WHERE id=? AND toTake=1", [id])?;
+        if tx.execute("UPDATE spesa SET toTake=0, count=MAX(count-1, 0) WHERE id=? AND toTake=1", [id])? > 0 {
+            log(&tx, id, Action::Unlisted, FROM_UNDO)?;
+        }
     }
     tx.commit()
 }
@@ -611,6 +729,9 @@ pub fn set_category(conn: &Connection, id: i64, category: i64) -> rusqlite::Resu
 /// for the next shopping.
 pub fn take(conn: &mut Connection, id: i64) -> rusqlite::Result<()> {
     let tx = conn.transaction()?;
+    if on_list(&tx, id)? {
+        log(&tx, id, Action::Taken, FROM_APP)?;
+    }
     let was_active = tx.execute(
         "UPDATE spesa SET toTake=0 WHERE id=? AND toTake=1 AND id NOT IN (SELECT spesa_id FROM on_hold)",
         [id],
@@ -885,6 +1006,58 @@ mod tests {
         hold(&mut conn, uova).unwrap();
         hold(&mut conn, latte).unwrap();
         assert_eq!(closed_sessions(&conn).unwrap(), 1);
+    }
+
+    #[test]
+    fn log_of_the_list() {
+        let mut conn = memory_db();
+        let entries = |c: &Connection| -> Vec<(String, String, String)> {
+            let mut log = load_log(c).unwrap();
+            log.reverse(); // oldest first
+            log.into_iter().map(|e| (e.product, e.action, e.source)).collect()
+        };
+        let id = |c: &Connection, name: &str| -> i64 {
+            c.query_row("SELECT id FROM spesa WHERE name=?", [name], |r| r.get(0)).unwrap()
+        };
+        add_product(&conn, "Banane", 1).unwrap();
+        add_product(&conn, "Banane", 1).unwrap(); // already on the list: nothing new
+        add_from_voice(&mut conn, "pomodorini").unwrap();
+        add_from_voice(&mut conn, "POMODORINI").unwrap(); // already on the list
+        let (banane, pomodorini) = (id(&conn, "Banane"), id(&conn, "Pomodorini"));
+        take(&mut conn, banane).unwrap();
+        restore(&mut conn, banane).unwrap();
+        take(&mut conn, banane).unwrap();
+        take(&mut conn, pomodorini).unwrap();
+        let added = put_back_all(&mut conn, &[banane, pomodorini]).unwrap();
+        unlist_all(&mut conn, &added).unwrap();
+        put_back(&conn, banane, "Banane", 1).unwrap();
+        unlist(&conn, banane, 1).unwrap();
+        put_back(&conn, pomodorini, "", 1).unwrap(); // deleted
+        let e = |p: &str, a: Action, s: &str| (p.to_string(), a.label().to_string(), s.to_string());
+        assert_eq!(
+            entries(&conn),
+            vec![
+                e("Banane", Action::Listed, FROM_APP),
+                e("Pomodorini", Action::Listed, FROM_ALEXA),
+                e("Banane", Action::Taken, FROM_APP),
+                e("Banane", Action::Relisted, FROM_UNDO),
+                e("Banane", Action::Taken, FROM_APP),
+                e("Pomodorini", Action::Taken, FROM_APP),
+                e("Banane", Action::Listed, FROM_ALL),
+                e("Pomodorini", Action::Listed, FROM_ALL),
+                e("Banane", Action::Unlisted, FROM_UNDO),
+                e("Pomodorini", Action::Unlisted, FROM_UNDO),
+                e("Banane", Action::Listed, FROM_APP),
+                e("Banane", Action::Unlisted, FROM_UNDO),
+                e("Pomodorini", Action::Deleted, FROM_APP),
+            ]
+        );
+        assert!(load_log(&conn).unwrap()[0].when.starts_with("oggi "));
+
+        // a month later the old entries are gone at the next change
+        conn.execute("UPDATE log SET at = at - ? * ? - 1", [LOG_DAYS, DAY]).unwrap();
+        add_product(&conn, "Latte", 52).unwrap();
+        assert_eq!(entries(&conn), vec![e("Latte", Action::Listed, FROM_APP)]);
     }
 
     #[test]

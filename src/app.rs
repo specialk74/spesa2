@@ -11,7 +11,7 @@ use leptos_router::path;
 
 use crate::icons::{IconCheck, IconClose, IconPause, IconPlus};
 use crate::api::{
-    add_product, get_state, hold_product, postpone_product, put_back, put_back_all,
+    add_product, get_log, get_state, hold_product, postpone_product, put_back, put_back_all,
     rename_product, restore_product, set_category, take_product, unhold_product, unlist_all,
     unlist_product, unpostpone_product,
 };
@@ -288,6 +288,7 @@ pub fn App() -> impl IntoView {
             <Routes fallback=|| view! { <p class="m-3">"Pagina non trovata"</p> }>
                 <Route path=path!("/spesa") view=CatalogPage/>
                 <Route path=path!("/spesa2") view=ListPage/>
+                <Route path=path!("/registro") view=LogPage/>
             </Routes>
         </Router>
         <UndoNotice/>
@@ -598,6 +599,39 @@ fn ListPage() -> impl IntoView {
             <HeldSection/>
             <RemovedSection/>
         </Transition>
+        <a class="log-link" href="/registro">"Registro della lista ›"</a>
+    }
+}
+
+/// `/registro`: what happened to the list in the last month (put on it, taken,
+/// taken off), newest first, and from where (app, Alexa...).
+#[component]
+fn LogPage() -> impl IntoView {
+    let ctx = ctx();
+    // reloaded with the list, whenever the database changes
+    let log = Resource::new(move || ctx.refresh.get(), |_| get_log());
+    let rows = move || log.get().and_then(Result::ok).unwrap_or_default();
+    view! {
+        <Header link="/spesa2"/>
+        <h2 class="section-title">"Registro della lista · ultimi 30 giorni"</h2>
+        <Transition fallback=loading>
+            {move || rows().is_empty().then(|| view! { <p class="m-2 log-empty">"Ancora niente."</p> })}
+            <table class="table table-sm log">
+                <tbody>
+                    <For each=rows key=|e| e.id children=|e| {
+                        let class = format!("log-{}", e.action.replace(' ', "-"));
+                        view! {
+                        <tr class=class>
+                            <td class="when">{e.when}</td>
+                            <td class="product">{e.product}</td>
+                            <td class="action">{e.action} <span class="source">" · " {e.source}</span></td>
+                        </tr>
+                        }
+                    }/>
+                </tbody>
+            </table>
+        </Transition>
+        <a class="log-link" href="/spesa2">"‹ Torna alla lista"</a>
     }
 }
 

@@ -73,6 +73,13 @@ cargo leptos build --release
 - `/spesa2`: la lista della spesa, raggruppata e colorata per categoria. In fondo, **"Tolti di
   recente"** mostra gli ultimi 20 prodotti tolti, dal più recente, con l'ora ("oggi 10:32").
   Toccare la riga rimette il prodotto in lista se è stato tolto per sbaglio
+- `/registro` (link "Registro della lista" in fondo a `/spesa2`): cosa è successo alla lista
+  negli ultimi 30 giorni, dal più recente: prodotti **messi in lista**, **presi**, **tolti dalla
+  lista** (un "Annulla") ed **eliminati**, con l'ora e da dove (**app**, **Alexa**, "Tutti in
+  lista", "Annulla"). Il registro è circolare: a ogni modifica le voci più vecchie di 30 giorni
+  vengono cancellate (tabella `log` del database). Le stesse righe finiscono anche nel log del
+  servizio (`lista: Banane: messo in lista (Alexa)`), e la sincronizzazione con Alexa scrive i
+  nomi dei prodotti che ha spostato (`alexa: 2 item(s) moved to the list: banane, pomodorini`)
 - il titolo nella barra in alto passa da una pagina all'altra
 - **toccare una riga** fa l'azione della riga (preso, rimetti in lista...); in basso compare per
   5 secondi un avviso come **"Preso: Latte · Annulla"** per annullarla (anche "non ora" e

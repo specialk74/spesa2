@@ -498,7 +498,13 @@ pub fn spawn(login_file: PathBuf, interval: Duration) -> anyhow::Result<()> {
         // that text, so a message that changes at every attempt sends no new notice
         let mut failing_since: Option<(std::time::Instant, String)> = None;
         loop {
-            let pause = match alexa.sync(|name| crate::db::with_db(|conn| crate::db::add_from_voice(conn, name))) {
+            let mut names = Vec::new();
+            let synced = alexa.sync(|name| {
+                crate::db::with_db(|conn| crate::db::add_from_voice(conn, name))?;
+                names.push(name.to_string());
+                Ok(())
+            });
+            let pause = match synced {
                 Ok(moved) => {
                     if last_error.take().is_some() {
                         eprintln!("alexa: sync working again");
@@ -506,7 +512,7 @@ pub fn spawn(login_file: PathBuf, interval: Duration) -> anyhow::Result<()> {
                     failing_since = None;
                     set_problem(Problem::Alexa, None);
                     if moved > 0 {
-                        eprintln!("alexa: {moved} item(s) moved to the list");
+                        eprintln!("alexa: {moved} item(s) moved to the list: {}", names.join(", "));
                     }
                     interval
                 }

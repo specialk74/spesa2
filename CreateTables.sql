@@ -39,6 +39,17 @@ CREATE TABLE shopping_sessions (
 	closed_at INTEGER NOT NULL
 );
 
+-- Log of the list: products put on it, taken, taken off (kept for a month).
+DROP TABLE IF EXISTS log;
+CREATE TABLE log (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	at INTEGER NOT NULL,
+	product TEXT NOT NULL,
+	action TEXT NOT NULL,
+	source TEXT NOT NULL
+);
+CREATE INDEX log_at ON log (at);
+
 -- Time (Unix seconds) at which the product was taken, also when the row
 -- is inserted by programs that do not set it (e.g. the old Python app).
 CREATE TRIGGER history_taken_at AFTER INSERT ON history
