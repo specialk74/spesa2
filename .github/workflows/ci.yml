@@ -71,6 +71,11 @@ jobs:
 
       - name: Frontend (target/site)
         run: cargo leptos build --release
+        env:
+          # wasm-opt (Binaryen) at a fixed version: otherwise cargo-leptos looks for the
+          # latest one, and a release named "version_134.a" (Dec 2026) made it fail
+          # ("failed to normalize version: 134.a", then a failed download)
+          LEPTOS_WASM_OPT_VERSION: version_133
 
       - uses: actions/setup-node@v7
         with:
