@@ -79,8 +79,12 @@ const PRODUCTS = [
     [8, 'Caffè', 46, 5, 0],
 ];
 
+// The server may still be writing after the previous test (slow CI machines): wait
+// for its lock like the server does (busy_timeout), instead of failing at once.
+const openDb = (file) => new DatabaseSync(file, { timeout: 10000 });
+
 function resetDb(file) {
-    const db = new DatabaseSync(file);
+    const db = openDb(file);
     db.exec(`
         CREATE TABLE IF NOT EXISTS spesa (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE NOT NULL,
             quantity INT NOT NULL, category INT NOT NULL, count INT NOT NULL, toTake BOOLEAN NOT NULL);
@@ -100,7 +104,7 @@ function resetDb(file) {
 }
 
 function query(file, sql, ...params) {
-    const db = new DatabaseSync(file);
+    const db = openDb(file);
     try { return db.prepare(sql).all(...params); } finally { db.close(); }
 }
 const one = (file, sql, ...params) => Object.values(query(file, sql, ...params)[0] ?? {})[0];
