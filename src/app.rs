@@ -1003,6 +1003,7 @@ fn RowName(
                         on:pointermove=move |ev| press.moved(&ev)
                         on:pointerup=move |_| press.up()
                         on:pointercancel=move |_| press.cancel()
+                        on:lostpointercapture=move |_| press.lost()
                         on:contextmenu=move |ev: MouseEvent| ev.prevent_default()
                         on:click=move |ev| press.click(&ev)
                     >
@@ -1076,6 +1077,9 @@ struct RowGesture {
     on_long: Callback<()>,
     on_swipe: Option<Callback<()>>,
     timer: StoredValue<Option<TimeoutHandle>>,
+    /// A button or finger is down on the name: with the mouse, `pointermove`
+    /// comes even without one, and that is not a drag.
+    active: StoredValue<bool>,
     start: StoredValue<(i32, i32)>,
     /// The finger moved past [`RowGesture::SLOP`]: decided, swipe or scroll.
     moved: StoredValue<bool>,
@@ -1097,6 +1101,7 @@ impl RowGesture {
             on_long: Callback::new(move |()| on_long()),
             on_swipe,
             timer: StoredValue::new(None),
+            active: StoredValue::new(false),
             start: StoredValue::new((0, 0)),
             moved: StoredValue::new(false),
             not_tap: StoredValue::new(false),
@@ -1110,6 +1115,15 @@ impl RowGesture {
             return; // right or middle mouse button
         }
         self.cancel_timer();
+        // the release comes here even if the mouse is off the name by then
+        #[cfg(feature = "hydrate")]
+        {
+            use wasm_bindgen::JsCast;
+            if let Some(el) = ev.current_target().and_then(|t| t.dyn_into::<web_sys::Element>().ok()) {
+                let _ = el.set_pointer_capture(ev.pointer_id());
+            }
+        }
+        self.active.set_value(true);
         self.moved.set_value(false);
         self.not_tap.set_value(false);
         self.swiping.set_value(false);
@@ -1126,6 +1140,9 @@ impl RowGesture {
     }
 
     fn moved(self, ev: &PointerEvent) {
+        if !self.active.get_value() {
+            return; // mouse passing over, no button down
+        }
         let (x, y) = self.start.get_value();
         let (dx, dy) = (ev.client_x() - x, ev.client_y() - y);
         if !self.moved.get_value() && (dx.abs() > Self::SLOP || dy.abs() > Self::SLOP) {
@@ -1143,6 +1160,7 @@ impl RowGesture {
 
     fn up(self) {
         self.cancel_timer();
+        self.active.set_value(false);
         if !self.swiping.get_value() {
             return;
         }
@@ -1162,8 +1180,17 @@ impl RowGesture {
     /// The browser took the gesture over (e.g. scrolling): nothing happens.
     fn cancel(self) {
         self.cancel_timer();
+        self.active.set_value(false);
         self.swiping.set_value(false);
         self.drag.set(0);
+    }
+
+    /// The pointer capture went away without a release (e.g. the window lost
+    /// focus mid-drag): as a cancel. After `up` it is nothing.
+    fn lost(self) {
+        if self.active.get_value() {
+            self.cancel();
+        }
     }
 
     fn cancel_timer(self) {
