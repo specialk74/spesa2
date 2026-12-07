@@ -174,7 +174,10 @@ quando viene preso l'ultimo prodotto non accantonato (prima lo faceva il program
 `telegram_bot`, lanciato da cron). Le spese chiuse sono contate nella tabella
 `shopping_sessions`; l'ultima già segnalata è in `last_session.txt` nella cartella dei dati, così
 un riavvio non manda di nuovo il messaggio (al primo avvio il file viene creato senza mandare
-niente). Legge `config.ini` nella cartella dei dati, come l'app Python:
+niente). Il giorno dopo (24 ore più tardi) il messaggio viene cancellato dalla chat; quelli
+ancora da cancellare sono in `telegram_to_delete.txt`, così sopravvivono a un riavvio (Telegram
+permette a un bot di cancellare i suoi messaggi solo entro 48 ore). Legge `config.ini` nella
+cartella dei dati, come l'app Python:
 
 ```ini
 [DEFAULT]

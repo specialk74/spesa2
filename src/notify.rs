@@ -6,6 +6,8 @@
 //!   not count), "Spesa finita..." is sent to
 //!   Telegram. The last closed shopping already notified is kept in
 //!   `<data>/last_session.txt`, so a restart does not send the message again.
+//!   The message is deleted from the chat a day later ([`SHOPPING_DONE_LIFETIME`]);
+//!   the ones still to delete are in `<data>/telegram_to_delete.txt`.
 //!   With [`Config::alexa_announce`], Alexa also says it on the chosen Echo
 //!   devices: `ALEXA_TEXT` in `config.ini`, read at every announcement (no
 //!   restart needed), or "La spesa è finita".
@@ -130,18 +132,110 @@ impl Telegram {
         Ok(Self { token: take("TELEGRAM_TOKEN")?, chat_id: take("TELEGRAM_CHAT_ID")? })
     }
 
-    /// Sends a message (blocking).
-    pub fn send(&self, text: &str) -> anyhow::Result<()> {
+    fn url(&self, method: &str) -> String {
         // SPESA_TELEGRAM_API: another address, to try it without sending real messages
         let api = std::env::var("SPESA_TELEGRAM_API").unwrap_or_else(|_| "https://api.telegram.org".into());
-        let url = format!("{api}/bot{}/sendMessage", self.token);
-        ureq::get(&url)
+        format!("{api}/bot{}/{method}", self.token)
+    }
+
+    /// Sends a message (blocking); returns its id, if Telegram gave it.
+    pub fn send(&self, text: &str) -> anyhow::Result<Option<i64>> {
+        let mut response = ureq::get(&self.url("sendMessage"))
             .query("chat_id", &self.chat_id)
             .query("text", text)
             .call()
             .context("sending the Telegram message")?;
-        Ok(())
+        let body = response.body_mut().read_to_string().unwrap_or_default();
+        Ok(message_id(&body))
     }
+
+    /// Deletes message `id` of the chat (blocking). Telegram refuses
+    /// ([`Deleted::Refused`]) a message already deleted by hand, or older than 48 hours.
+    fn delete(&self, id: i64) -> anyhow::Result<Deleted> {
+        let result = ureq::get(&self.url("deleteMessage"))
+            .query("chat_id", &self.chat_id)
+            .query("message_id", id.to_string())
+            .call();
+        match result {
+            Ok(_) => Ok(Deleted::Yes),
+            Err(ureq::Error::StatusCode(400)) => Ok(Deleted::Refused),
+            Err(e) => Err(e).context("deleting the Telegram message"),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum Deleted {
+    Yes,
+    /// Telegram will never delete it: no point in trying again.
+    Refused,
+}
+
+/// `result.message_id` of a `sendMessage` answer.
+fn message_id(body: &str) -> Option<i64> {
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    value.get("result")?.get("message_id")?.as_i64()
+}
+
+// ---------------------------------------------------------------------------
+// "Spesa finita..." deleted the day after
+
+/// "Spesa finita..." is deleted from the chat this long after it was sent
+/// (Telegram lets a bot delete its messages for 48 hours).
+const SHOPPING_DONE_LIFETIME: i64 = DAY;
+/// Messages still to delete, one per line: `<when> <message id>` (unix time),
+/// so a restart does not forget them.
+const TO_DELETE_FILE: &str = "telegram_to_delete.txt";
+
+fn read_to_delete(file: &Path) -> Vec<(i64, i64)> {
+    let text = std::fs::read_to_string(file).unwrap_or_default();
+    text.lines()
+        .filter_map(|line| {
+            let (when, id) = line.trim().split_once(' ')?;
+            Some((when.trim().parse().ok()?, id.trim().parse().ok()?))
+        })
+        .collect()
+}
+
+fn write_to_delete(file: &Path, messages: &[(i64, i64)]) -> anyhow::Result<()> {
+    let text: String = messages.iter().map(|(when, id)| format!("{when} {id}\n")).collect();
+    std::fs::write(file, text).with_context(|| format!("writing {}", file.display()))
+}
+
+/// Remembers to delete message `id` at time `when`.
+fn schedule_delete(data_dir: &Path, when: i64, id: i64) -> anyhow::Result<()> {
+    let file = data_dir.join(TO_DELETE_FILE);
+    let mut messages = read_to_delete(&file);
+    messages.push((when, id));
+    write_to_delete(&file, &messages)
+}
+
+/// Deletes the messages whose time has come; the others (and those that failed
+/// for a network error) stay for the next check.
+fn delete_old_messages(data_dir: &Path, telegram: &Telegram, now: i64) -> anyhow::Result<()> {
+    let file = data_dir.join(TO_DELETE_FILE);
+    let messages = read_to_delete(&file);
+    if messages.is_empty() {
+        return Ok(());
+    }
+    let mut keep = Vec::new();
+    let mut error = None;
+    for (when, id) in messages {
+        if when > now || error.is_some() {
+            keep.push((when, id));
+            continue;
+        }
+        match telegram.delete(id) {
+            Ok(Deleted::Yes) => eprintln!("notify: \"{SHOPPING_DONE}\" deleted from Telegram"),
+            Ok(Deleted::Refused) => eprintln!("notify: Telegram did not delete message {id}: already deleted?"),
+            Err(e) => {
+                keep.push((when, id));
+                error = Some(e);
+            }
+        }
+    }
+    write_to_delete(&file, &keep)?;
+    error.map_or(Ok(()), Err)
 }
 
 /// Minimal INI reader: the keys (upper-cased) of the `[DEFAULT]` section.
@@ -352,6 +446,11 @@ impl Checker {
         {
             errors.push(format!("shopping done: {e:#}"));
         }
+        if let Some(telegram) = &config.telegram
+            && let Err(e) = delete_old_messages(&config.data_dir, telegram, crate::db::now())
+        {
+            errors.push(format!("deleting \"{SHOPPING_DONE}\": {e:#}"));
+        }
         if let Some(file) = &config.backup_status {
             let status = std::fs::read_to_string(file).ok();
             let problem = backup_problem_at(status.as_deref(), crate::db::now(), config.backup_max_age);
@@ -426,8 +525,14 @@ fn check_shopping_done(
         Done::Nothing => return Ok(()),
         Done::Send => {
             if let Some(telegram) = telegram {
-                telegram.send(SHOPPING_DONE)?; // on error nothing is saved: retried next time
+                let id = telegram.send(SHOPPING_DONE)?; // on error nothing is saved: retried next time
                 eprintln!("notify: shopping closed, \"{SHOPPING_DONE}\" sent to Telegram");
+                // deleted the day after (a failure here must not send it again)
+                if let Some(id) = id
+                    && let Err(e) = schedule_delete(data_dir, crate::db::now() + SHOPPING_DONE_LIFETIME, id)
+                {
+                    eprintln!("notify: {e:#}");
+                }
             }
             // Alexa: once, best effort (a failure is logged, Telegram is not retried for it)
             if let Some((login, names)) = alexa {
@@ -488,7 +593,7 @@ fn notify_problem(
         return Ok(());
     }
     match telegram {
-        Some(telegram) => telegram.send(&text),
+        Some(telegram) => telegram.send(&text).map(drop),
         None => Ok(()),
     }
 }
@@ -614,6 +719,30 @@ mod tests {
         assert_eq!(alexa_text(&dir), "La spesa è finita"); // no ALEXA_TEXT
         std::fs::write(dir.join("config.ini"), "[DEFAULT]\nALEXA_TEXT = Spesa fatta, grazie!\n").unwrap();
         assert_eq!(alexa_text(&dir), "Spesa fatta, grazie!");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn message_id_of_the_answer() {
+        assert_eq!(message_id(r#"{"ok":true,"result":{"message_id":42,"text":"x"}}"#), Some(42));
+        assert_eq!(message_id(r#"{"ok":true}"#), None);
+        assert_eq!(message_id("rotto"), None);
+    }
+
+    #[test]
+    fn messages_to_delete_are_kept_until_their_time() {
+        let dir = std::env::temp_dir().join(format!("spesa-to-delete-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(TO_DELETE_FILE);
+        assert!(read_to_delete(&file).is_empty()); // no file
+        schedule_delete(&dir, 1000, 7).unwrap();
+        schedule_delete(&dir, 2000, 8).unwrap();
+        std::fs::write(&file, std::fs::read_to_string(&file).unwrap() + "rotta\n").unwrap();
+        assert_eq!(read_to_delete(&file), vec![(1000, 7), (2000, 8)]);
+        // not their time yet: Telegram is not called, nothing changes
+        let telegram = Telegram { token: "x".into(), chat_id: "1".into() };
+        delete_old_messages(&dir, &telegram, 999).unwrap();
+        assert_eq!(read_to_delete(&file), vec![(1000, 7), (2000, 8)]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
