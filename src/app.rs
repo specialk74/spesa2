@@ -156,10 +156,16 @@ fn screen_rect(_form: NodeRef<leptos::html::Form>) -> Option<Rect> {
 }
 
 /// A short vibration, where the phone allows it (Android; not iPhone).
+///
+/// No browser on iOS has `navigator.vibrate`: calling it there throws a JavaScript
+/// exception that stops the whole tap handler, so it is looked for first.
 fn buzz() {
     #[cfg(feature = "hydrate")]
     if let Some(window) = web_sys::window() {
-        let _ = window.navigator().vibrate_with_duration(25);
+        let navigator = window.navigator();
+        if web_sys::js_sys::Reflect::has(&navigator, &"vibrate".into()).unwrap_or(false) {
+            let _ = navigator.vibrate_with_duration(25);
+        }
     }
 }
 

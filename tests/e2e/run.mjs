@@ -214,6 +214,16 @@ const TESTS = {
         assert((await page.notice()) === '', 'notice still shown after Annulla');
     },
 
+    async 'lista: tocco senza vibrazione (iPhone)'(page, db) {
+        // no browser on iOS has navigator.vibrate: calling it would throw
+        await page.eval(`delete Navigator.prototype.vibrate`);
+        assert(await page.eval(`!('vibrate' in navigator)`), 'vibrate still there');
+        await page.tap('Pane');
+        await waitFor('taken in the database', () => one(db, 'SELECT toTake FROM spesa WHERE id=2') === 0);
+        await waitFor('notice "Preso: Pane"', async () => (await page.notice()) === 'Preso: Pane');
+        await waitFor('row gone', async () => !(await page.rowVisible('Pane')));
+    },
+
     async "lista: l'avviso sparisce da solo"(page, db) {
         await page.tap('Pane');
         await waitFor('notice', async () => (await page.notice()) !== '');
