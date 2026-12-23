@@ -4,6 +4,7 @@
 //! - [`app`]: user interface (server-side rendered, hydrated in the browser)
 //! - [`api`]: server functions called by the UI
 //! - [`db`]: SQLite access (server only)
+//! - [`areas`]: areas of the shops and their sequence, in SQLite (server only)
 //! - [`alexa`]: import from the Alexa shopping list (server only)
 //! - [`notify`]: Telegram messages and backup checks (server only)
 
@@ -14,6 +15,8 @@ pub mod model;
 
 #[cfg(feature = "ssr")]
 pub mod alexa;
+#[cfg(feature = "ssr")]
+pub mod areas;
 #[cfg(feature = "ssr")]
 pub mod db;
 #[cfg(feature = "ssr")]

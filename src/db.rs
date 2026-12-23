@@ -210,7 +210,8 @@ pub fn ensure_schema(conn: &Connection) -> rusqlite::Result<()> {
     if !has_taken_at {
         conn.execute_batch("ALTER TABLE history ADD COLUMN taken_at INTEGER")?;
     }
-    conn.execute_batch(TAKEN_AT_TRIGGER)
+    conn.execute_batch(TAKEN_AT_TRIGGER)?;
+    crate::areas::ensure_schema(conn)
 }
 
 /// Runs database work on a fresh connection (blocking, for background threads).
@@ -407,8 +408,8 @@ fn product_from_row(r: &Row) -> rusqlite::Result<Product> {
     Ok(Product {
         id: r.get(0)?,
         name,
-        category: int_of(&r.get(2)?),
-        count: int_of(&r.get(3)?),
+        count: int_of(&r.get(2)?),
+        area: r.get(3)?,
     })
 }
 
@@ -421,10 +422,11 @@ fn products(conn: &Connection, sql: &str) -> rusqlite::Result<Vec<Product>> {
 /// with a human-readable local time ("oggi 10:32", "ieri 18:05", "18/11 09:15").
 fn recently_removed(conn: &Connection) -> rusqlite::Result<Vec<Removed>> {
     let mut stmt = conn.prepare(&format!(
-        "SELECT s.id, s.name, s.category, s.count, {}
+        "SELECT s.id, s.name, s.count, p.area_id, {}
          FROM (SELECT spesa_id, MAX(id) AS last FROM history GROUP BY spesa_id) AS latest
          JOIN history AS h ON h.id = latest.last
          JOIN spesa AS s ON s.id = latest.spesa_id
+         LEFT JOIN product_areas AS p ON p.spesa_id = s.id
          WHERE s.toTake = 0
          ORDER BY h.id DESC
          LIMIT ?",
@@ -485,7 +487,9 @@ pub fn load_state(conn: &Connection) -> rusqlite::Result<State> {
 fn load_state_at(conn: &Connection, now: i64) -> rusqlite::Result<State> {
     let catalog = products(
         conn,
-        "SELECT id, name, category, count FROM spesa WHERE toTake=0 ORDER BY count DESC, name",
+        "SELECT id, name, count,
+                    (SELECT area_id FROM product_areas p WHERE p.spesa_id = spesa.id)
+             FROM spesa WHERE toTake=0 ORDER BY count DESC, name",
     )?;
     Ok(State {
         removed: recently_removed(conn)?,
@@ -493,15 +497,21 @@ fn load_state_at(conn: &Connection, now: i64) -> rusqlite::Result<State> {
         catalog,
         list: products(
             conn,
-            "SELECT id, name, category, count FROM spesa
-             WHERE toTake=1 AND id NOT IN (SELECT spesa_id FROM on_hold) ORDER BY category, name",
+            "SELECT id, name, count,
+                    (SELECT area_id FROM product_areas p WHERE p.spesa_id = spesa.id)
+             FROM spesa
+             WHERE toTake=1 AND id NOT IN (SELECT spesa_id FROM on_hold) ORDER BY name",
         )?,
         held: products(
             conn,
-            "SELECT id, name, category, count FROM spesa
-             WHERE toTake=1 AND id IN (SELECT spesa_id FROM on_hold) ORDER BY category, name",
+            "SELECT id, name, count,
+                    (SELECT area_id FROM product_areas p WHERE p.spesa_id = spesa.id)
+             FROM spesa
+             WHERE toTake=1 AND id IN (SELECT spesa_id FROM on_hold) ORDER BY name",
         )?,
         sessions: closed_sessions(conn)?,
+        areas: crate::areas::names(conn)?,
+        shops: crate::areas::shops(conn)?,
         problems: Vec::new(), // filled by api::get_state
     })
 }
@@ -524,8 +534,9 @@ pub fn count_on_list(conn: &Connection) -> rusqlite::Result<i64> {
     )
 }
 
-/// Puts a product on the list by name, creating it if it does not exist.
-pub fn add_product(conn: &Connection, name: &str, category: i64) -> rusqlite::Result<()> {
+/// Puts a product on the list by name, creating it if it does not exist. Without
+/// an `area` an existing product keeps its own, a new one goes to "Varie".
+pub fn add_product(conn: &Connection, name: &str, area: Option<i64>) -> rusqlite::Result<()> {
     let name = normalize_name(name);
     if name.is_empty() {
         return Ok(());
@@ -539,17 +550,24 @@ pub fn add_product(conn: &Connection, name: &str, category: i64) -> rusqlite::Re
             // asked for again while on hold: it is wanted in this shopping
             conn.execute("DELETE FROM on_hold WHERE spesa_id=?", [id])?;
             conn.execute(
-                "UPDATE spesa SET toTake=1, category=?, count=count+1 WHERE id=?",
-                params![category, id],
+                "UPDATE spesa SET toTake=1, count=count+1 WHERE id=?",
+                [id],
             )?;
+            if let Some(area) = area {
+                crate::areas::set_product_area(conn, id, area)?;
+            }
             (!was_listed).then_some(id)
         }
         None => {
             conn.execute(
-                "INSERT INTO spesa (name, quantity, category, count, toTake) VALUES (?, 0, ?, 0, 1)",
-                params![name, category],
+                "INSERT INTO spesa (name, quantity, category, count, toTake) VALUES (?, 0, 0, 0, 1)",
+                [&name],
             )?;
-            Some(conn.last_insert_rowid())
+            let id = conn.last_insert_rowid();
+            if let Some(area) = area {
+                crate::areas::set_product_area(conn, id, area)?;
+            }
+            Some(id)
         }
     };
     if let Some(id) = listed {
@@ -568,7 +586,7 @@ fn on_list(conn: &Connection, id: i64) -> rusqlite::Result<bool> {
 
 /// Puts a product on the list from a voice assistant, which gives only a name
 /// (often lowercase): an existing product is matched ignoring case and keeps
-/// its name and category; a new one gets category 0 ("Varie").
+/// its name and area; a new one goes to "Varie" (the area of number 0).
 pub fn add_from_voice(conn: &mut Connection, name: &str) -> rusqlite::Result<()> {
     let name = capitalize(&normalize_name(name));
     if name.is_empty() {
@@ -613,7 +631,7 @@ fn capitalize(s: &str) -> String {
 
 /// Puts a catalog product back on the list, possibly renaming it.
 /// An empty name deletes the product.
-pub fn put_back(conn: &Connection, id: i64, name: &str, category: i64) -> rusqlite::Result<()> {
+pub fn put_back(conn: &Connection, id: i64, name: &str) -> rusqlite::Result<()> {
     let name = normalize_name(name);
     if name.is_empty() {
         log(conn, id, Action::Deleted, FROM_APP)?;
@@ -621,8 +639,8 @@ pub fn put_back(conn: &Connection, id: i64, name: &str, category: i64) -> rusqli
     } else {
         let was_listed = on_list(conn, id)?;
         conn.execute(
-            "UPDATE spesa SET toTake=1, name=?, category=?, count=count+1 WHERE id=?",
-            params![name, category, id],
+            "UPDATE spesa SET toTake=1, name=?, count=count+1 WHERE id=?",
+            params![name, id],
         )?;
         if !was_listed {
             log(conn, id, Action::Listed, FROM_APP)?;
@@ -646,12 +664,11 @@ pub fn restore(conn: &mut Connection, id: i64) -> rusqlite::Result<()> {
 }
 
 /// Undoes "put back on the list": the product leaves the list without counting
-/// as a purchase, and gets back its previous category. Does nothing if it is no
-/// longer on the list.
-pub fn unlist(conn: &Connection, id: i64, category: i64) -> rusqlite::Result<()> {
+/// as a purchase. Does nothing if it is no longer on the list.
+pub fn unlist(conn: &Connection, id: i64) -> rusqlite::Result<()> {
     if conn.execute(
-        "UPDATE spesa SET toTake=0, count=MAX(count-1, 0), category=? WHERE id=? AND toTake=1",
-        params![category, id],
+        "UPDATE spesa SET toTake=0, count=MAX(count-1, 0) WHERE id=? AND toTake=1",
+        [id],
     )? > 0
     {
         log(conn, id, Action::Unlisted, FROM_UNDO)?;
@@ -712,12 +729,6 @@ pub fn rename(conn: &Connection, id: i64, name: &str) -> rusqlite::Result<Option
         conn.execute("UPDATE spesa SET name=? WHERE id=?", params![name, id])?;
     }
     Ok(taken)
-}
-
-/// Changes the category of a product.
-pub fn set_category(conn: &Connection, id: i64, category: i64) -> rusqlite::Result<()> {
-    conn.execute("UPDATE spesa SET category=? WHERE id=?", params![category, id])?;
-    Ok(())
 }
 
 /// Marks a product as bought, recording it in the history (kept for
@@ -829,6 +840,7 @@ mod tests {
     fn memory_db() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(CREATE_TABLES).unwrap();
+        crate::areas::ensure_schema(&conn).unwrap();
         conn
     }
 
@@ -847,8 +859,8 @@ mod tests {
     #[test]
     fn renames_unless_the_name_is_taken() {
         let conn = memory_db();
-        add_product(&conn, "Latte", 52).unwrap();
-        add_product(&conn, "Pane", 1).unwrap();
+        add_product(&conn, "Latte", None).unwrap();
+        add_product(&conn, "Pane", None).unwrap();
         let id = |name: &str| -> i64 {
             conn.query_row("SELECT id FROM spesa WHERE name=?", [name], |r| r.get(0)).unwrap()
         };
@@ -866,7 +878,7 @@ mod tests {
     #[test]
     fn undo_put_back_and_postpone() {
         let mut conn = memory_db();
-        add_product(&conn, "Latte", 52).unwrap();
+        add_product(&conn, "Latte", None).unwrap();
         let id: i64 = conn.query_row("SELECT id FROM spesa", [], |r| r.get(0)).unwrap();
         take(&mut conn, id).unwrap();
         let row = |conn: &Connection| -> (i64, i64, i64) {
@@ -876,11 +888,11 @@ mod tests {
             .unwrap()
         };
         let before = row(&conn);
-        put_back(&conn, id, "Latte", 99).unwrap();
+        put_back(&conn, id, "Latte").unwrap();
         assert_eq!(row(&conn).0, 1);
-        unlist(&conn, id, 52).unwrap();
+        unlist(&conn, id).unwrap();
         assert_eq!(row(&conn), before);
-        unlist(&conn, id, 7).unwrap(); // not on the list: nothing changes
+        unlist(&conn, id).unwrap(); // not on the list: nothing changes
         assert_eq!(row(&conn), before);
 
         postpone(&conn, id, 5).unwrap();
@@ -893,7 +905,7 @@ mod tests {
     fn all_on_the_list_and_undo() {
         let mut conn = memory_db();
         for name in ["Latte", "Pane", "Uova"] {
-            add_product(&conn, name, 1).unwrap();
+            add_product(&conn, name, None).unwrap();
         }
         let id = |conn: &Connection, name: &str| -> i64 {
             conn.query_row("SELECT id FROM spesa WHERE name=?", [name], |r| r.get(0)).unwrap()
@@ -922,7 +934,7 @@ mod tests {
         let conn = open(&path).unwrap();
         use_wal(&conn).unwrap();
         ensure_schema(&conn).unwrap();
-        add_product(&conn, "Pane", 35).unwrap();
+        add_product(&conn, "Pane", None).unwrap();
         // the setting is in the file: a new connection finds it, and sees the data
         let other = open(&path).unwrap();
         let mode: String = other.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap();
@@ -935,8 +947,8 @@ mod tests {
     #[test]
     fn on_hold_until_the_shopping_is_over() {
         let mut conn = memory_db();
-        for (name, category) in [("Latte", 52), ("Pane", 35), ("Uova", 51)] {
-            add_product(&conn, name, category).unwrap();
+        for name in ["Latte", "Pane", "Uova"] {
+            add_product(&conn, name, None).unwrap();
         }
         let id = |name: &str| -> i64 {
             conn.query_row("SELECT id FROM spesa WHERE name=?", [name], |r| r.get(0)).unwrap()
@@ -972,8 +984,8 @@ mod tests {
     #[test]
     fn holding_the_last_product_closes_the_shopping() {
         let mut conn = memory_db();
-        for (name, category) in [("Pane", 35), ("Uova", 51), ("Latte", 52)] {
-            add_product(&conn, name, category).unwrap();
+        for name in ["Pane", "Uova", "Latte"] {
+            add_product(&conn, name, None).unwrap();
         }
         let id = |c: &Connection, name: &str| -> i64 {
             c.query_row("SELECT id FROM spesa WHERE name=?", [name], |r| r.get(0)).unwrap()
@@ -1019,8 +1031,8 @@ mod tests {
         let id = |c: &Connection, name: &str| -> i64 {
             c.query_row("SELECT id FROM spesa WHERE name=?", [name], |r| r.get(0)).unwrap()
         };
-        add_product(&conn, "Banane", 1).unwrap();
-        add_product(&conn, "Banane", 1).unwrap(); // already on the list: nothing new
+        add_product(&conn, "Banane", None).unwrap();
+        add_product(&conn, "Banane", None).unwrap(); // already on the list: nothing new
         add_from_voice(&mut conn, "pomodorini").unwrap();
         add_from_voice(&mut conn, "POMODORINI").unwrap(); // already on the list
         let (banane, pomodorini) = (id(&conn, "Banane"), id(&conn, "Pomodorini"));
@@ -1030,9 +1042,9 @@ mod tests {
         take(&mut conn, pomodorini).unwrap();
         let added = put_back_all(&mut conn, &[banane, pomodorini]).unwrap();
         unlist_all(&mut conn, &added).unwrap();
-        put_back(&conn, banane, "Banane", 1).unwrap();
-        unlist(&conn, banane, 1).unwrap();
-        put_back(&conn, pomodorini, "", 1).unwrap(); // deleted
+        put_back(&conn, banane, "Banane").unwrap();
+        unlist(&conn, banane).unwrap();
+        put_back(&conn, pomodorini, "").unwrap(); // deleted
         let e = |p: &str, a: Action, s: &str| (p.to_string(), a.label().to_string(), s.to_string());
         assert_eq!(
             entries(&conn),
@@ -1056,7 +1068,7 @@ mod tests {
 
         // a month later the old entries are gone at the next change
         conn.execute("UPDATE log SET at = at - ? * ? - 1", [LOG_DAYS, DAY]).unwrap();
-        add_product(&conn, "Latte", 52).unwrap();
+        add_product(&conn, "Latte", None).unwrap();
         assert_eq!(entries(&conn), vec![e("Latte", Action::Listed, FROM_APP)]);
     }
 
@@ -1069,31 +1081,30 @@ mod tests {
     #[test]
     fn shopping_flow() {
         let mut conn = memory_db();
-        add_product(&conn, "Pane", 35).unwrap();
-        add_product(&conn, "Latte", 50).unwrap();
-        add_product(&conn, "  ", 50).unwrap(); // ignored
+        add_product(&conn, "Pane", None).unwrap();
+        add_product(&conn, "Latte", None).unwrap();
+        add_product(&conn, "  ", None).unwrap(); // ignored
         let state = load_state(&conn).unwrap();
-        assert_eq!(state.list.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Pane", "Latte"]);
+        assert_eq!(state.list.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Latte", "Pane"]);
         assert!(state.catalog.is_empty());
 
-        let pane = state.list[0].id;
+        let pane = state.list[1].id;
         take(&mut conn, pane).unwrap();
         assert_eq!(count_on_list(&conn).unwrap(), 1);
 
         // adding an existing product by name increments its counter
-        add_product(&conn, "Pane", 36).unwrap();
+        add_product(&conn, "Pane", None).unwrap();
         let state = load_state(&conn).unwrap();
-        assert_eq!(state.list[0], Product { id: pane, name: "Pane".into(), category: 36, count: 1 });
+        assert_eq!(state.list[1], Product { id: pane, name: "Pane".into(), count: 1, area: Some(1) });
 
-        set_category(&conn, pane, 70).unwrap();
         take(&mut conn, pane).unwrap();
-        put_back(&conn, pane, "Pane integrale", 35).unwrap();
+        put_back(&conn, pane, "Pane integrale").unwrap();
         let state = load_state(&conn).unwrap();
-        assert_eq!(state.list[0].name, "Pane integrale");
-        assert_eq!(state.list[0].count, 2);
+        assert_eq!(state.list[1].name, "Pane integrale");
+        assert_eq!(state.list[1].count, 2);
 
         // empty name deletes
-        put_back(&conn, pane, "", 35).unwrap();
+        put_back(&conn, pane, "").unwrap();
         assert_eq!(load_state(&conn).unwrap().list.len(), 1);
     }
 
@@ -1109,7 +1120,7 @@ mod tests {
         assert!(!w.poll(&path).unwrap(), "initial open is not a change");
         assert!(!w.poll(&path).unwrap());
 
-        add_product(&open(&path).unwrap(), "Pane", 35).unwrap();
+        add_product(&open(&path).unwrap(), "Pane", None).unwrap();
         assert!(w.poll(&path).unwrap(), "commit by another connection");
         assert!(!w.poll(&path).unwrap());
 
@@ -1133,7 +1144,7 @@ mod tests {
     fn recently_removed_and_restore() {
         let mut conn = memory_db();
         for name in ["Pane", "Latte", "Uova"] {
-            add_product(&conn, name, 35).unwrap();
+            add_product(&conn, name, None).unwrap();
         }
         take(&mut conn, 1).unwrap();
         take(&mut conn, 3).unwrap();
@@ -1155,7 +1166,7 @@ mod tests {
     #[test]
     fn adds_from_voice() {
         let mut conn = memory_db();
-        add_product(&conn, "Latte soia", 52).unwrap();
+        add_product(&conn, "Latte soia", Some(10)).unwrap();
         take(&mut conn, 1).unwrap();
 
         add_from_voice(&mut conn, "latte soia").unwrap(); // existing, any case
@@ -1164,8 +1175,8 @@ mod tests {
         add_from_voice(&mut conn, " ").unwrap(); // ignored
 
         let state = load_state(&conn).unwrap();
-        let list: Vec<_> = state.list.iter().map(|p| (p.name.as_str(), p.category, p.count)).collect();
-        assert_eq!(list, [("Uova", 0, 0), ("Latte soia", 52, 1)]);
+        let list: Vec<_> = state.list.iter().map(|p| (p.name.as_str(), p.area, p.count)).collect();
+        assert_eq!(list, [("Latte soia", Some(10), 1), ("Uova", Some(1), 0)]);
     }
 
     #[test]
@@ -1194,7 +1205,7 @@ mod tests {
     #[test]
     fn history_keeps_the_last_400_days() {
         let mut conn = memory_db();
-        add_product(&conn, "Pane", 35).unwrap();
+        add_product(&conn, "Pane", None).unwrap();
         let t = now();
         for days_ago in [500, 401, 399, 10] {
             conn.execute(
@@ -1212,7 +1223,7 @@ mod tests {
     fn suggests_by_frequency() {
         let mut conn = memory_db();
         for name in ["Latte", "Detersivo", "Pane", "Nuovo"] {
-            add_product(&conn, name, 35).unwrap();
+            add_product(&conn, name, None).unwrap();
         }
         conn.execute("UPDATE spesa SET toTake=0", []).unwrap();
         let now = 1_000 * DAY;

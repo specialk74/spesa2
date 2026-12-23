@@ -9,6 +9,10 @@ CREATE TABLE spesa (
 	toTake BOOLEAN NOT NULL
 );
 
+-- Area of each product (src/areas.rs): the ids change, so it is dropped too; the
+-- server creates it again at startup. Areas and shops are kept.
+DROP TABLE IF EXISTS product_areas;
+
 DROP TABLE IF EXISTS history;
 
 CREATE TABLE history (

@@ -3,7 +3,7 @@
    are for the light theme, the dark one changes them at the end of the file. */
 
 :root {
-	/* how much of a category color is kept (the rest is white), see shown_color */
+	/* how much of an area's color is kept (the rest is white), see shown_color */
 	--cat-mix: 100%;
 }
 
@@ -34,10 +34,6 @@ body {
 
 .row-item > .when {
 	line-height: 18px; /* 12px */
-}
-
-.row-item > .tag {
-	line-height: 13.5px; /* 9px */
 }
 
 .row-item > .form-control {
@@ -113,15 +109,18 @@ body {
 	height: 22px;
 }
 
-/* Short fields */
-.input-group > .input-category {
-	flex: 0 0 52px;
-	width: 52px;
+/* Area of a product: next to the name of a new one, on its own line under the
+   name while a product is being edited (long press) */
+.input-group > .area-select {
+	flex: 0 0 34%;
+	font-size: 16px; /* smaller, iOS zooms in when it is tapped */
+	text-overflow: ellipsis;
 }
 
-.input-group > .tag {
-	font-size: 13px;
-	padding: 0 4px;
+.row-item > .area-select {
+	flex: 0 0 100%;
+	margin-top: 2px;
+	border-radius: var(--bs-border-radius-sm) !important;
 }
 
 /* Section titles ("Da ricomprare", "Tolti di recente"...) */
@@ -197,7 +196,90 @@ body {
 	color: var(--bs-danger);
 }
 
-/* Space between category groups on the shopping list */
+/* /spesa2: the shop this phone is in */
+.shop-choice {
+	margin: 0 0.25rem 0.5rem;
+	width: calc(100% - 0.5rem);
+	font-size: 16px; /* smaller, iOS zooms in when it is tapped */
+}
+
+/* /aree: areas, their sequence in each shop, their products */
+.shops {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 0.5rem;
+	margin: 0 0.25rem 0.5rem;
+}
+
+.areas-hint {
+	margin: 0.5rem;
+	color: var(--bs-gray-600);
+}
+
+.row-item.area .btn-icon,
+.row-item.area .area-grip {
+	min-height: 40px; /* tapped often, one after the other */
+}
+
+.row-item.area .btn-icon {
+	flex-basis: 44px;
+}
+
+/* the handle: dragged up or down, it must not scroll the page */
+.row-item.area .area-grip {
+	flex: 0 0 44px;
+	justify-content: center;
+	padding: 0;
+	cursor: grab;
+	color: var(--bs-gray-600);
+	touch-action: none;
+	-webkit-user-select: none;
+	user-select: none;
+	-webkit-touch-callout: none;
+}
+
+/* while an area is dragged the others move away smoothly */
+.row-item.area.sorting:not(.dragged) {
+	transition: transform 150ms ease-out;
+}
+
+.row-item.area.dragged {
+	position: relative;
+	z-index: 10;
+	opacity: 0.9;
+	box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35);
+}
+
+.row-item.area.dragged .area-grip {
+	cursor: grabbing;
+}
+
+.area-open {
+	margin: 0.25rem 0.25rem 1rem 1rem;
+	padding-left: 0.5rem;
+	border-left: 3px solid var(--bs-border-color);
+}
+
+.area-product {
+	display: flex;
+	align-items: center;
+	gap: 0.5rem;
+	padding: 0.15rem 0.25rem;
+	border-bottom: 1px solid var(--bs-border-color);
+}
+
+.area-product .product {
+	flex: 1;
+	min-width: 0;
+	overflow-wrap: anywhere;
+}
+
+.area-product .form-select {
+	flex: 0 0 42%;
+	font-size: 16px; /* smaller, iOS zooms in when it is tapped */
+}
+
+/* Space between areas on the shopping list */
 .group-gap {
 	height: 0;
 	transition: height 200ms ease-in-out;
@@ -380,6 +462,10 @@ body {
 
 /* "Riduci movimento" on the phone: no motion, only the final message, fading */
 @media (prefers-reduced-motion: reduce) {
+	.row-item.area.sorting:not(.dragged) {
+		transition: none;
+	}
+
 	.group-gap {
 		transition: none;
 	}
@@ -448,6 +534,7 @@ body {
 }
 
 [data-bs-theme="dark"] .section-title,
+[data-bs-theme="dark"] .areas-hint,
 [data-bs-theme="dark"] .row-item.suggested .freq,
 [data-bs-theme="dark"] .row-item.removed > .name,
 [data-bs-theme="dark"] .row-item.removed > .when,

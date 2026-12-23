@@ -40,6 +40,24 @@ pub fn IconPause() -> impl IntoView {
     view! { <Icon path="M8.5 5.5v13M15.5 5.5v13"/> }
 }
 
+/// Three lines: the handle to drag a row.
+#[component]
+pub fn IconGrip() -> impl IntoView {
+    view! { <Icon path="M5 7h14M5 12h14M5 17h14"/> }
+}
+
+/// Arrow up: earlier in the sequence.
+#[component]
+pub fn IconUp() -> impl IntoView {
+    view! { <Icon path="M5 15l7-7 7 7"/> }
+}
+
+/// Arrow down: later in the sequence.
+#[component]
+pub fn IconDown() -> impl IntoView {
+    view! { <Icon path="M5 9l7 7 7-7"/> }
+}
+
 /// Plus: add a product.
 #[component]
 pub fn IconPlus() -> impl IntoView {

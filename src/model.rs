@@ -7,10 +7,11 @@ use serde::{Deserialize, Serialize};
 pub struct Product {
     pub id: i64,
     pub name: String,
-    /// Position in the shop: products are listed in this order while shopping.
-    pub category: i64,
     /// How many times the product has been put on the list.
     pub count: i64,
+    /// Its area (`/aree`), if any.
+    #[serde(default)]
+    pub area: Option<i64>,
 }
 
 /// A product recently taken off the shopping list.
@@ -44,24 +45,65 @@ pub struct Suggested {
     pub days_ago: i64,
 }
 
+/// An area of the shops ("Verdure", "Surgelati"...), the same for all of them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Area {
+    pub id: i64,
+    pub name: String,
+    /// How many products are in it.
+    pub products: i64,
+}
+
+/// A shop, with its own sequence of the areas.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Shop {
+    pub id: i64,
+    pub name: String,
+    /// Ids of all the areas, in the order they are met in this shop.
+    pub order: Vec<i64>,
+}
+
+/// Areas and shops (`/aree`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Areas {
+    /// In the order they were created.
+    pub areas: Vec<Area>,
+    pub shops: Vec<Shop>,
+    /// How many products have no area.
+    pub unassigned: i64,
+}
+
+/// A product as listed in its area (`/aree`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct AreaProduct {
+    pub id: i64,
+    pub name: String,
+}
+
 /// Everything the UI needs, loaded in a single request.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct State {
     /// Products *not* on the list, most frequently bought first.
     pub catalog: Vec<Product>,
-    /// The shopping list, ordered by category.
+    /// The shopping list, by name (the app orders it by area, see [`sort_list`]).
     pub list: Vec<Product>,
     /// Products taken most recently, newest first.
     pub removed: Vec<Removed>,
     /// Catalog products due to be bought again, most overdue first.
     pub suggested: Vec<Suggested>,
-    /// "Accantonati": on the list but out of the current shopping, ordered by
-    /// category; they come back when it is over.
+    /// "Accantonati": on the list but out of the current shopping, by name;
+    /// they come back when it is over.
     #[serde(default)]
     pub held: Vec<Product>,
     /// Shoppings closed so far: when it grows, the shopping was just finished.
     #[serde(default)]
     pub sessions: i64,
+    /// Id and name of the areas, in the order they were created.
+    #[serde(default)]
+    pub areas: Vec<(i64, String)>,
+    /// The shops and their sequences of areas, for the order of the list.
+    #[serde(default)]
+    pub shops: Vec<Shop>,
     /// Things that stopped working (backup, Alexa...), shown at the top of the app.
     #[serde(default)]
     pub problems: Vec<String>,
@@ -126,7 +168,8 @@ pub fn describe_ago(days: i64) -> String {
     }
 }
 
-/// Reference categories (value = position in the shop) offered by autocompletion.
+/// The initial areas, each with the first of the old numbers of the products that
+/// belong to it (0-9 "Varie", 10-14 "Scuola"...).
 pub const CATEGORIES: &[(i64, &str)] = &[
     (0, "Varie"),
     (10, "Scuola"),
@@ -145,7 +188,7 @@ pub const CATEGORIES: &[(i64, &str)] = &[
     (75, "Surgelati"),
 ];
 
-/// Text color of each group of 5 categories on the shopping list.
+/// Text colors of the areas on the shopping list (they were one every 5 numbers).
 const GROUP_COLORS: [&str; 21] = [
     "rgb(0, 0, 0)",
     "rgb(128, 0, 0)",
@@ -170,29 +213,26 @@ const GROUP_COLORS: [&str; 21] = [
     "rgb(128, 64, 64)",
 ];
 
-/// Categories are grouped 5 by 5 (0-4, 5-9, ...).
-pub fn group_of(category: i64) -> i64 {
-    category / 5
+/// Color of an area on the shopping list: the initial ones, created from
+/// [`CATEGORIES`] (ids from 1), have the color their numbers had; those added later
+/// share the colors left.
+pub fn area_color(area: Option<i64>) -> &'static str {
+    const FREE: [usize; 6] = [16, 17, 1, 18, 19, 20];
+    let Some(id) = area.filter(|id| *id > 0) else { return GROUP_COLORS[0] };
+    let index = id as usize - 1;
+    match CATEGORIES.get(index) {
+        Some((number, _)) => GROUP_COLORS[*number as usize / 5],
+        None => GROUP_COLORS[FREE[(index - CATEGORIES.len()) % FREE.len()]],
+    }
 }
 
-/// Color used for a product of this category on the shopping list.
-pub fn category_color(category: i64) -> &'static str {
-    let last = GROUP_COLORS.len() as i64 - 1;
-    GROUP_COLORS[group_of(category).clamp(0, last) as usize]
-}
-
-/// Name of the reference category this value falls into (e.g. 66 -> "Freddi").
-pub fn category_label(category: i64) -> &'static str {
-    CATEGORIES
-        .iter()
-        .rev()
-        .find(|(value, _)| *value <= category)
-        .map_or(CATEGORIES[0].1, |(_, label)| label)
-}
-
-/// Parses a category typed by the user.
-pub fn parse_category(s: &str) -> Option<i64> {
-    s.trim().parse().ok()
+/// Orders the shopping list by area, in the given sequence of areas, then by name;
+/// products without an area last.
+pub fn sort_list(list: &mut [Product], order: &[i64]) {
+    list.sort_by_cached_key(|p| {
+        let place = order.iter().position(|a| Some(*a) == p.area);
+        (place.unwrap_or(usize::MAX), p.name.to_lowercase(), p.id)
+    });
 }
 
 fn contains_ci(haystack: &str, needle: &str) -> bool {
@@ -212,23 +252,11 @@ pub fn suggest_products<'a>(catalog: &'a [Product], query: &str, limit: usize) -
         .collect()
 }
 
-/// Reference categories matching `query` by name or by number.
-pub fn suggest_categories(query: &str) -> Vec<(i64, &'static str)> {
-    let query = query.trim();
-    CATEGORIES
-        .iter()
-        .filter(|(value, label)| {
-            query.is_empty() || contains_ci(label, query) || value.to_string().starts_with(query)
-        })
-        .copied()
-        .collect()
-}
-
-/// Whether product `id` starts a new category group in `list` (ordered by
-/// category): its group differs from the one of the product before it.
+/// Whether product `id` starts a new area in `list` (see [`sort_list`]): its area
+/// differs from the one of the product before it.
 pub fn starts_group(list: &[Product], id: i64) -> bool {
     match list.iter().position(|p| p.id == id) {
-        Some(i) if i > 0 => group_of(list[i - 1].category) != group_of(list[i].category),
+        Some(i) if i > 0 => list[i - 1].area != list[i].area,
         _ => false,
     }
 }
@@ -237,36 +265,38 @@ pub fn starts_group(list: &[Product], id: i64) -> bool {
 mod tests {
     use super::*;
 
-    fn product(id: i64, name: &str, category: i64) -> Product {
-        Product { id, name: name.into(), category, count: 0 }
-    }
-
-    #[test]
-    fn colors_and_labels() {
-        assert_eq!(category_color(66), "rgb(64, 128, 170)"); // group 13
-        assert_eq!(category_color(-3), "rgb(0, 0, 0)");
-        assert_eq!(category_color(500), "rgb(128, 64, 64)");
-        assert_eq!(category_label(66), "Freddi");
-        assert_eq!(category_label(3), "Varie");
+    fn product(id: i64, name: &str, area: Option<i64>) -> Product {
+        Product { id, name: name.into(), count: 0, area }
     }
 
     #[test]
     fn suggestions() {
-        let catalog = vec![product(1, "Mozzarella", 66), product(2, "Pane", 35)];
+        let catalog = vec![product(1, "Mozzarella", None), product(2, "Pane", None)];
         let found: Vec<_> = suggest_products(&catalog, "MOZZ", 10).iter().map(|p| p.id).collect();
         assert_eq!(found, vec![1]);
         assert!(suggest_products(&catalog, "  ", 10).is_empty());
-        assert_eq!(suggest_categories("fre"), vec![(65, "Freddi")]);
-        assert_eq!(suggest_categories("7"), vec![(70, "Carni"), (75, "Surgelati")]);
-        assert_eq!(suggest_categories("").len(), CATEGORIES.len());
     }
 
     #[test]
-    fn group_breaks() {
-        let list = vec![product(1, "a", 66), product(2, "b", 67), product(3, "c", 70)];
-        let flags: Vec<_> = list.iter().map(|p| starts_group(&list, p.id)).collect();
-        assert_eq!(flags, vec![false, false, true]);
+    fn list_by_area() {
+        let mut list = vec![
+            product(1, "pere", Some(12)),
+            product(2, "Mele", Some(12)),
+            product(3, "Pane", Some(7)),
+            product(4, "Boh", None),
+        ];
+        let ids = |list: &[Product]| list.iter().map(|p| p.id).collect::<Vec<_>>();
+        sort_list(&mut list, &[12, 7]);
+        assert_eq!(ids(&list), [2, 1, 3, 4]);
+        let gaps: Vec<_> = list.iter().map(|p| starts_group(&list, p.id)).collect();
+        assert_eq!(gaps, [false, false, true, true]);
         assert!(!starts_group(&list, 99)); // not in the list
+        sort_list(&mut list, &[7, 12]);
+        assert_eq!(ids(&list), [3, 2, 1, 4]);
+
+        assert_eq!(area_color(Some(12)), "rgb(0, 128, 255)"); // Verdure, as numbers 60-64
+        assert_eq!(area_color(Some(16)), GROUP_COLORS[16]);
+        assert_eq!(area_color(None), GROUP_COLORS[0]);
     }
 
     #[test]
@@ -293,11 +323,5 @@ mod tests {
         assert_eq!(describe_every(10), "ogni 10 giorni");
         assert_eq!(describe_ago(1), "ieri");
         assert_eq!(describe_ago(8), "8 giorni fa");
-    }
-
-    #[test]
-    fn parse() {
-        assert_eq!(parse_category(" 65 "), Some(65));
-        assert_eq!(parse_category("x"), None);
     }
 }

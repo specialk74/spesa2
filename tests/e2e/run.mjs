@@ -65,7 +65,8 @@ async function waitFor(what, fn, timeout = 5000, every = 50) {
 const DAY = 86400;
 const NOW = Math.floor(Date.now() / 1000);
 
-// On the list: four products in three category groups (33 | 35 | 61, 63).
+// On the list: four products in three areas (Detersivi | Pane | Verdure), given by
+// the server from the old numbers.
 // In the catalog: three bought often, and "Caffè", bought every week and last
 // bought 9 days ago, so it is in "Da ricomprare".
 const PRODUCTS = [
@@ -95,6 +96,9 @@ function resetDb(file) {
         CREATE TABLE IF NOT EXISTS shopping_sessions (id INTEGER PRIMARY KEY AUTOINCREMENT, closed_at INTEGER NOT NULL);
         DELETE FROM spesa; DELETE FROM history; DELETE FROM postponed; DELETE FROM on_hold;
         DELETE FROM shopping_sessions;`);
+    // areas and shops: made by the server at startup, back to the initial ones here
+    if (db.prepare("SELECT 1 FROM sqlite_master WHERE name='areas'").get())
+        db.exec('DELETE FROM shops; DELETE FROM shop_areas; DELETE FROM areas WHERE category IS NULL;');
     const add = db.prepare('INSERT INTO spesa (id, name, quantity, category, count, toTake) VALUES (?, ?, 0, ?, ?, ?)');
     for (const p of PRODUCTS) add.run(...p);
     const buy = db.prepare('INSERT INTO history (spesa_id, taken_at) VALUES (?, ?)');
@@ -375,6 +379,74 @@ const TESTS = {
         assert((await page.notice()) === '', 'notice shown');
     },
 
+    async 'lista: nel negozio scelto segue la sua sequenza'(page, db) {
+        const names = () => page.eval(`[...document.querySelectorAll('form.row-item:not(.removed):not(.held) .row-btn')]
+            .filter((b) => b.offsetHeight).map((b) => b.textContent.trim()).join()`);
+        const noShop = 'Ammorbidente,Pane,Pomodorini,Spinaci', byShop = 'Pomodorini,Spinaci,Ammorbidente,Pane';
+        const choose = (text) => page.eval(`(() => { const s = document.querySelector('.shop-choice');
+            s.value = [...s.options].find((o) => o.text.startsWith('${text}')).value;
+            s.dispatchEvent(new Event('change', { bubbles: true })); })()`);
+        const chosen = () => page.eval(`document.querySelector('.shop-choice').selectedOptions[0].text`);
+        assert(await page.eval(`!document.querySelector('.shop-choice')`), 'choice without shops');
+        query(db, "INSERT INTO shops (name) VALUES ('Lidl')");
+        // only "Verdure" was moved: the other areas follow, as they were created
+        query(db, `INSERT INTO shop_areas SELECT s.id, a.id, 0 FROM shops s, areas a WHERE a.name = 'Verdure'`);
+        await waitFor('choice of the shop', () => page.eval(`!!document.querySelector('.shop-choice')`));
+        assert((await names()) === noShop, 'order without a shop: ' + await names());
+        await choose('Lidl');
+        await waitFor('order of the shop', async () => (await names()) === byShop);
+        // remembered on this phone
+        await page.open(await page.eval('location.href'));
+        await waitFor('same order after reloading', async () => (await names()) === byShop);
+        assert((await chosen()) === 'Lidl', 'shown: ' + await chosen());
+        await page.tap('Pomodorini'); // taking a product still works
+        await waitFor('taken', () => one(db, 'SELECT toTake FROM spesa WHERE id=4') === 0);
+        await waitFor('the others keep the order', async () => (await names()) === 'Spinaci,Ammorbidente,Pane');
+        await choose('Nessun');
+        await waitFor('first order again', async () => (await names()) === 'Ammorbidente,Pane,Spinaci');
+        // the shop is deleted while chosen: the first order
+        await choose('Lidl');
+        await waitFor('order of the shop again', async () => (await names()).startsWith('Spinaci'));
+        query(db, 'DELETE FROM shops');
+        await waitFor('first order, no choice', async () => (await names()).startsWith('Ammorbidente')
+            && await page.eval(`!document.querySelector('.shop-choice')`));
+    },
+
+    async 'lista: pressione lunga e cambio di area'(page, db) {
+        const area = (id) => one(db, 'SELECT a.name FROM areas a JOIN product_areas p ON p.area_id=a.id WHERE p.spesa_id=?', id);
+        assert(await page.eval(`!document.querySelector('.row-item input, .row-item select')`), 'a field in the rows');
+        await page.longPress('Pomodorini');
+        await page.eval(`(() => { const s = document.querySelector('.row-item .area-select');
+            if (s.selectedOptions[0].text !== 'Verdure') throw new Error('shown: ' + s.selectedOptions[0].text);
+            s.value = [...s.options].find((o) => o.text === 'Varie').value;
+            s.dispatchEvent(new Event('change', { bubbles: true })); })()`);
+        assert(area(4) === 'Verdure', 'saved before ✓');
+        await page.eval(`document.querySelector('.row-item .btn-success').click()`);
+        await waitFor('new area', () => area(4) === 'Varie');
+        await waitFor('first in the list', () => page.eval(`document.querySelector('form.row-item .row-btn')?.textContent === 'Pomodorini'`));
+        assert(one(db, 'SELECT name FROM spesa WHERE id=4') === 'Pomodorini', 'renamed');
+    },
+
+    async 'lista: prodotto nuovo, con e senza area'(page, db) {
+        const area = (name) => one(db, 'SELECT a.name FROM areas a JOIN product_areas p ON p.area_id=a.id JOIN spesa s ON s.id=p.spesa_id WHERE s.name=?', name);
+        const add = async (name) => {
+            await page.eval(`document.querySelector('form.my-3 input').focus()`);
+            await page.send('Input.insertText', { text: name });
+            await page.eval(`document.querySelector('form.my-3 .btn-add').click()`);
+        };
+        await page.eval(`(() => { const s = document.querySelector('form.my-3 select');
+            s.value = [...s.options].find((o) => o.text === 'Pasta').value;
+            s.dispatchEvent(new Event('change', { bubbles: true })); })()`);
+        await add('Riso');
+        await waitFor('in the chosen area', () => area('Riso') === 'Pasta');
+        assert(await page.eval(`document.querySelector('form.my-3 select').value === ''`), 'area not cleared');
+        await add('Spago');
+        await waitFor('without a choice: Varie', () => area('Spago') === 'Varie');
+        await add('Latte'); // from the catalog: it keeps its area
+        await waitFor('on the list', () => one(db, 'SELECT toTake FROM spesa WHERE id=5') === 1);
+        assert(area('Latte') === 'Latte', 'area of Latte: ' + area('Latte'));
+    },
+
     async 'catalogo: trascinare non rimette in lista'(page, db) {
         await page.drag('Latte', 150);
         await sleep(800);
@@ -384,12 +456,12 @@ const TESTS = {
     },
 
     async 'catalogo: rimetti in lista e Annulla'(page, db) {
-        const before = query(db, 'SELECT count, category, toTake FROM spesa WHERE id=5')[0];
+        const before = query(db, 'SELECT count, toTake FROM spesa WHERE id=5')[0];
         await page.tap('Latte');
         await waitFor('notice "In lista: Latte"', async () => (await page.notice()) === 'In lista: Latte');
         await waitFor('on the list', () => one(db, 'SELECT toTake FROM spesa WHERE id=5') === 1);
         await page.eval(`document.querySelector('.undo-btn').click()`);
-        await waitFor('back as before', () => JSON.stringify(query(db, 'SELECT count, category, toTake FROM spesa WHERE id=5')[0])
+        await waitFor('back as before', () => JSON.stringify(query(db, 'SELECT count, toTake FROM spesa WHERE id=5')[0])
             === JSON.stringify(before));
         await waitFor('row visible again', () => page.rowVisible('Latte'));
     },
@@ -419,6 +491,77 @@ const TESTS = {
             `[...document.querySelectorAll('.autocomplete-menu .dropdown-item')].some((e) => e.textContent.includes('Latte'))`));
     },
 
+    async 'aree: negozi, sequenza e nuova area'(page, db) {
+        const names = () => page.eval(`[...document.querySelectorAll('.row-item.area .row-btn')].map((b) => b.firstChild.textContent).join()`);
+        const add = async (form, text) => {
+            await page.eval(`document.querySelector('.${form} input').focus()`);
+            await page.send('Input.insertText', { text });
+            await page.eval(`document.querySelector('.${form} button').click()`);
+        };
+        const click = (area, button) => page.eval(`[...document.querySelectorAll('.row-item.area')]
+            .find((r) => r.textContent.includes('${area}')).querySelector('${button}').click()`);
+        assert((await names()).startsWith('Varie,Scuola,Vestiti'), 'initial areas: ' + await names());
+        assert(await page.eval(`!document.querySelector('.area-up')`), 'arrows without a shop');
+
+        await add('add-shop', 'Lidl');
+        await waitFor('first shop', () => page.eval(`document.querySelector('.shop.btn-primary')?.textContent === 'Lidl'`));
+        await add('add-shop', 'Coop');
+        await waitFor('new shop chosen', () => page.eval(`document.querySelector('.shop.btn-primary')?.textContent === 'Coop'`));
+        // two quick taps add up
+        await click('Vestiti', '.area-up');
+        await click('Vestiti', '.area-up');
+        await waitFor('moved to the top', async () => (await names()).startsWith('Vestiti,Varie,Scuola'));
+        // dragged by the handle, from place 14 to place 2
+        const grip = (area) => page.eval(`(() => { const r = [...document.querySelectorAll('.row-item.area')]
+            .find((r) => r.textContent.includes('${area}')).querySelector('.area-grip').getBoundingClientRect();
+            return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()`);
+        const touch = (type, p) => page.send('Input.dispatchTouchEvent', { type, touchPoints: p ? [p] : [] });
+        const drag = async (from, y, holdMs = 50) => {
+            await touch('touchStart', from);
+            for (let i = 1; i <= 10; i++) { await sleep(16); await touch('touchMove', { x: from.x, y: from.y + ((y - from.y) * i) / 10 }); }
+            await sleep(holdMs);
+            await touch('touchEnd');
+        };
+        await drag(await grip('Carni'), (await grip('Varie')).y - 8);
+        await waitFor('moved to place 2', async () => (await names()).startsWith('Vestiti,Carni,Varie,Scuola'));
+        const saved = () => query(db, `SELECT a.name FROM shop_areas s JOIN areas a ON a.id=s.area_id
+            JOIN shops n ON n.id=s.shop_id WHERE n.name='Coop' ORDER BY s.position`).map((r) => r.name).join();
+        await waitFor('saved', async () => saved().startsWith('Vestiti,Carni,Varie,Scuola') && saved() === await names());
+        // held at the bottom of the screen: the page scrolls and it gets to the end
+        await page.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 500, deviceScaleFactor: 2, mobile: true });
+        try {
+            await page.eval(`scrollTo({ top: 0, behavior: 'instant' })`);
+            await drag(await grip('Vestiti'), 480, 1500);
+            await waitFor('last', async () => saved().endsWith(',Vestiti') && saved() === await names());
+        } finally {
+            await page.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 2, mobile: true });
+        }
+        assert(await page.eval(`[...document.querySelectorAll('.row-item.area')].every((r) => !r.style.transform)`), 'rows left moved');
+        await page.eval(`[...document.querySelectorAll('.shop')].find((b) => b.textContent === 'Lidl').click()`);
+        await waitFor('the other shop as before', async () => (await names()).startsWith('Varie,Scuola,Vestiti'));
+
+        await add('add-area', 'Frutta');
+        await waitFor('new area, last', async () => (await names()).endsWith(',Frutta'));
+        await add('add-area', 'frutta');
+        await waitFor('name already used', () => page.eval(
+            `document.querySelector('.alert-danger')?.textContent.includes('Esiste già') ?? false`));
+        assert(one(db, "SELECT COUNT(*) FROM areas WHERE name='Frutta'") === 1, 'area added twice');
+    },
+
+    async 'aree: spostare un prodotto in un\'altra area'(page, db) {
+        const area = () => one(db, 'SELECT a.name FROM areas a JOIN product_areas p ON p.area_id=a.id WHERE p.spesa_id=4');
+        assert(area() === 'Verdure', 'initial area: ' + area());
+        const products = () => page.eval(`[...document.querySelectorAll('.area-product .product')].map((p) => p.textContent).join()`);
+        await page.eval(`[...document.querySelectorAll('.area .row-btn')].find((b) => b.textContent.includes('Verdure')).click()`);
+        await waitFor('its products', async () => (await products()) === 'Pomodorini,Spinaci');
+        await page.eval(`(() => { const s = document.querySelector('.area-product select');
+            s.value = [...s.options].find((o) => o.text === 'Freddi').value;
+            s.dispatchEvent(new Event('change', { bubbles: true })); })()`);
+        await waitFor('moved', () => area() === 'Freddi');
+        await waitFor('gone from the area', async () => (await products()) === 'Spinaci');
+        assert(one(db, 'SELECT category FROM spesa WHERE id=4') === 63, 'the number changed');
+    },
+
     async 'navigazione nella pagina (WASM attivo)'(page) {
         await page.eval(`window.__same = 1; document.querySelector('.navbar-brand').click()`);
         await waitFor('on /spesa2 without reloading', () => page.eval(`location.pathname === '/spesa2' && window.__same === 1`));
@@ -426,7 +569,7 @@ const TESTS = {
 };
 
 // which page each test starts from
-const START = (name) => (name.startsWith('catalogo') || name.startsWith('navigazione') ? '/spesa' : '/spesa2');
+const START = (name) => (name.startsWith('aree') ? '/aree' : name.startsWith('catalogo') || name.startsWith('navigazione') ? '/spesa' : '/spesa2');
 
 // ---------------------------------------------------------------------------
 // Run

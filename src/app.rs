@@ -1,5 +1,7 @@
 //! User interface: rendered on the server, then hydrated in the browser.
 
+mod areas;
+
 use std::time::Duration;
 
 use leptos::ev::{KeyboardEvent, MouseEvent, PointerEvent, SubmitEvent};
@@ -12,12 +14,12 @@ use leptos_router::path;
 use crate::icons::{IconCheck, IconClose, IconPause, IconPlus};
 use crate::api::{
     add_product, get_log, get_state, hold_product, postpone_product, put_back, put_back_all,
-    rename_product, restore_product, set_category, take_product, unhold_product, unlist_all,
+    rename_product, restore_product, set_product_area, take_product, unhold_product, unlist_all,
     unlist_product, unpostpone_product,
 };
 use crate::model::{
-    Product, Removed, State, Suggested, category_color, category_label, describe_ago,
-    describe_every, parse_category, starts_group, suggest_categories, suggest_products,
+    Product, Removed, Shop, State, Suggested, area_color, describe_ago, describe_every,
+    sort_list, starts_group, suggest_products,
 };
 
 /// Shown in the navbar: `SPESA_VERSION` set at build time by tools/version.sh
@@ -41,7 +43,7 @@ const THEME_SCRIPT: &str = "(function(){var m=window.matchMedia('(prefers-color-
 function set(){document.documentElement.setAttribute('data-bs-theme',m.matches?'dark':'light')}\
 set();m.addEventListener('change',set)})()";
 
-/// The color of a category as shown: as it is on a light background, lighter on a
+/// The color of an area as shown: as it is on a light background, lighter on a
 /// dark one (`--cat-mix` in style/main.css), so that dark blues stay readable.
 fn shown_color(color: &str) -> String {
     format!("color-mix(in srgb, {color} var(--cat-mix, 100%), white)")
@@ -109,6 +111,37 @@ struct Ctx {
     /// they stay in the list until then, so that the next row does not take their
     /// place while they are still visible.
     leaving: RwSignal<Vec<Product>>,
+    /// The shop this phone is shopping in (kept in the browser, see [`stored_shop`]).
+    shop: RwSignal<Option<i64>>,
+}
+
+/// Where the browser keeps the chosen shop.
+#[cfg(feature = "hydrate")]
+const SHOP_KEY: &str = "spesa-negozio";
+
+/// The shop chosen on this phone, if any.
+#[cfg(feature = "hydrate")]
+fn stored_shop() -> Option<i64> {
+    let storage = web_sys::window()?.local_storage().ok()??;
+    storage.get_item(SHOP_KEY).ok()??.parse().ok()
+}
+
+#[cfg(not(feature = "hydrate"))]
+fn stored_shop() -> Option<i64> {
+    None
+}
+
+/// Remembers the chosen shop on this phone (if the browser allows it).
+fn store_shop(shop: Option<i64>) {
+    #[cfg(feature = "hydrate")]
+    if let Some(Ok(Some(storage))) = web_sys::window().map(|w| w.local_storage()) {
+        let _ = match shop {
+            Some(id) => storage.set_item(SHOP_KEY, &id.to_string()),
+            None => storage.remove_item(SHOP_KEY),
+        };
+    }
+    #[cfg(not(feature = "hydrate"))]
+    let _ = shop;
 }
 
 /// A visual effect, drawn above the page by [`Effects`] and removed when it ends.
@@ -185,8 +218,8 @@ struct Undo {
 enum UndoAction {
     /// Undo "taken".
     Restore(i64),
-    /// Undo "put back on the list": back to this category.
-    Unlist(i64, i64),
+    /// Undo "put back on the list".
+    Unlist(i64),
     /// Undo "put back" from "Tolti di recente".
     Take(i64),
     /// Undo "non ora".
@@ -202,6 +235,22 @@ enum UndoAction {
 impl Ctx {
     fn loaded(&self) -> State {
         self.state.get().and_then(Result::ok).unwrap_or_default()
+    }
+
+    /// The sequence of areas the list follows: the one of the current shop, or the
+    /// areas as they were created.
+    fn area_order(&self) -> Vec<i64> {
+        match self.current_shop() {
+            Some(shop) => shop.order,
+            None => self.loaded().areas.into_iter().map(|(id, _)| id).collect(),
+        }
+    }
+
+    /// The shop whose sequence the list follows; `None` if none was
+    /// chosen on this phone or it no longer exists.
+    fn current_shop(&self) -> Option<Shop> {
+        let id = self.shop.get()?;
+        self.loaded().shops.into_iter().find(|s| s.id == id)
     }
 
     /// Shows the "Annulla" notice for the tap on `row` just done.
@@ -240,7 +289,7 @@ impl Ctx {
         }
         match undo.action {
             UndoAction::Restore(id) => self.mutate(restore_product(id)),
-            UndoAction::Unlist(id, category) => self.mutate(unlist_product(id, category)),
+            UndoAction::Unlist(id) => self.mutate(unlist_product(id)),
             UndoAction::Take(id) => self.mutate(take_product(id)),
             UndoAction::Unpostpone(id) => self.mutate(unpostpone_product(id)),
             UndoAction::Unhold(id) => self.mutate(unhold_product(id)),
@@ -274,6 +323,7 @@ pub fn App() -> impl IntoView {
     provide_meta_context();
     let refresh = RwSignal::new(0u32);
     let state = Resource::new(move || refresh.get(), |_| get_state());
+    let shop = RwSignal::new(None);
     provide_context(Ctx {
         state,
         refresh,
@@ -283,7 +333,10 @@ pub fn App() -> impl IntoView {
         just_taken: StoredValue::new(false),
         seen_sessions: StoredValue::new(None),
         leaving: RwSignal::new(Vec::new()),
+        shop,
     });
+    // after the hydration: the server does not know the shop of this phone
+    Effect::new(move |_| shop.set(stored_shop()));
     // Effects run only in the browser: reload whenever the database changes.
     Effect::new(move |_| listen_db_changes(refresh));
 
@@ -295,6 +348,7 @@ pub fn App() -> impl IntoView {
                 <Route path=path!("/spesa") view=CatalogPage/>
                 <Route path=path!("/spesa2") view=ListPage/>
                 <Route path=path!("/registro") view=LogPage/>
+                <Route path=path!("/aree") view=areas::AreasPage/>
             </Routes>
         </Router>
         <UndoNotice/>
@@ -515,14 +569,14 @@ fn SuggestedRow(suggested: Suggested) -> impl IntoView {
     let ctx = ctx();
     let Suggested { product, every_days, days_ago } = suggested;
     let done = RwSignal::new(false);
-    let (id, name, category) = (product.id, product.name.clone(), product.category);
+    let (id, name, area) = (product.id, product.name.clone(), product.area);
     let add = {
         let name = name.clone();
         move |ev: SubmitEvent| {
             ev.prevent_default();
             done.set(true);
-            ctx.mutate(put_back(id, name.clone(), category));
-            ctx.offer_undo(format!("In lista: {name}"), UndoAction::Unlist(id, category), done);
+            ctx.mutate(put_back(id, name.clone()));
+            ctx.offer_undo(format!("In lista: {name}"), UndoAction::Unlist(id), done);
         }
     };
     let later = {
@@ -536,7 +590,7 @@ fn SuggestedRow(suggested: Suggested) -> impl IntoView {
     let detail = format!("{} · ultima volta {}", describe_every(every_days), describe_ago(days_ago));
     view! {
         <form class="input-group input-group-sm row-item suggested" class:d-none=done on:submit=add>
-            <RowName id name title="Metti in lista" detail/>
+            <RowName id name area title="Metti in lista" detail/>
             <button
                 class="btn btn-outline-secondary btn-icon btn-later"
                 type="button"
@@ -549,7 +603,7 @@ fn SuggestedRow(suggested: Suggested) -> impl IntoView {
     }
 }
 
-/// `/spesa2`: the shopping list, grouped and colored by category.
+/// `/spesa2`: the shopping list, grouped and colored by area.
 #[component]
 fn ListPage() -> impl IntoView {
     let ctx = ctx();
@@ -562,7 +616,7 @@ fn ListPage() -> impl IntoView {
                 list.push(p);
             }
         }
-        list.sort_by(|a, b| (a.category, &a.name).cmp(&(b.category, &b.name)));
+        sort_list(&mut list, &ctx.area_order());
         list
     });
     // a shopping was closed by a product taken or put on hold here (`State::sessions` grew):
@@ -595,6 +649,7 @@ fn ListPage() -> impl IntoView {
         <NewProductForm/>
         <hr/>
         <Transition fallback=loading>
+            <ShopChoice/>
             // keyed by the product only: when other rows come or go, a row is kept
             // (with a rename in progress) and only its group gap changes
             <For
@@ -605,7 +660,32 @@ fn ListPage() -> impl IntoView {
             <HeldSection/>
             <RemovedSection/>
         </Transition>
+        <a class="log-link" href="/aree">"Aree e negozi ›"</a>
         <a class="log-link" href="/registro">"Registro della lista ›"</a>
+    }
+}
+
+/// The shop this phone is in: the list follows its sequence of areas. Nothing to
+/// choose until a shop is added on `/aree`.
+#[component]
+fn ShopChoice() -> impl IntoView {
+    let ctx = ctx();
+    let choose = move |ev| {
+        let shop = event_target_value(&ev).parse().ok();
+        store_shop(shop);
+        ctx.shop.set(shop);
+    };
+    let current = move || ctx.current_shop().map(|s| s.id);
+    move || {
+        let shops = ctx.loaded().shops;
+        (!shops.is_empty()).then(|| view! {
+            <select class="form-select form-select-sm shop-choice" aria-label="Negozio" on:change=choose>
+                <option value="" prop:selected=move || current().is_none()>"Nessun negozio"</option>
+                {shops.into_iter().map(|s| view! {
+                    <option value=s.id.to_string() prop:selected=move || current() == Some(s.id)>{s.name}</option>
+                }).collect_view()}
+            </select>
+        })
     }
 }
 
@@ -683,17 +763,20 @@ fn Header(link: &'static str) -> impl IntoView {
 fn NewProductForm() -> impl IntoView {
     let ctx = ctx();
     let name = RwSignal::new(String::new());
-    let category = RwSignal::new(String::new());
-    let invalid = RwSignal::new(false);
+    let area = RwSignal::new(None::<i64>);
 
     // This form is not inside a <Transition/>, where reading the state resource
     // is a hydration hazard (Leptos warns about it). An effect, which may read it,
-    // copies the catalog into a plain signal; effects run only in the browser,
+    // copies the catalog and the areas into plain signals; effects run only in the browser,
     // and the suggestions are empty anyway while the page is rendered.
     let catalog = RwSignal::new(Vec::<Product>::new());
+    let areas = RwSignal::new(Vec::<(i64, String)>::new());
     Effect::new(move |_| {
         if let Some(Ok(state)) = ctx.state.get() {
             catalog.set(state.catalog);
+            if areas.with_untracked(|a| *a != state.areas) {
+                areas.set(state.areas);
+            }
         }
     });
     let suggestions = Signal::derive(move || {
@@ -703,30 +786,28 @@ fn NewProductForm() -> impl IntoView {
                 .into_iter()
                 .map(|p| Suggestion {
                     label: p.name.clone(),
-                    hint: format!("{} · {}", p.category, category_label(p.category)),
-                    value: p.category.to_string(),
+                    hint: areas.with(|areas| {
+                        let name = areas.iter().find(|(id, _)| Some(*id) == p.area);
+                        name.map(|(_, name)| name.clone()).unwrap_or_default()
+                    }),
+                    area: p.area,
                 })
                 .collect()
         })
     });
     let select = Callback::new(move |s: Suggestion| {
         name.set(s.label);
-        category.set(s.value);
+        area.set(s.area);
     });
     let submit = move |ev: SubmitEvent| {
         ev.prevent_default();
-        let Some(cat) = parse_category(&category.get_untracked()) else {
-            invalid.set(true);
-            return;
-        };
-        invalid.set(false);
         let product = name.get_untracked();
         if product.trim().is_empty() {
             return;
         }
         name.set(String::new());
-        category.set(String::new());
-        ctx.mutate(add_product(product, cat));
+        ctx.mutate(add_product(product, area.get_untracked()));
+        area.set(None);
     };
 
     view! {
@@ -741,12 +822,13 @@ fn NewProductForm() -> impl IntoView {
                 class="form-control"
                 placeholder="Prodotto"
             />
-            <CategoryInput value=category invalid placeholder="C: 0"/>
+            // nothing chosen: a new product goes to "Varie", the others keep their area
+            <AreaSelect value=area areas=areas none="Area"/>
         </form>
     }
 }
 
-/// A catalog product: tapping the row (or Enter on the category) puts it back on the list.
+/// A catalog product: tapping the row puts it back on the list.
 #[component]
 fn CatalogRow(product: Product) -> impl IntoView {
     let ctx = ctx();
@@ -754,45 +836,28 @@ fn CatalogRow(product: Product) -> impl IntoView {
     let done = RwSignal::new(false);
     let name = product.name;
     let label = name.clone();
-    let original = product.category;
-    let category = RwSignal::new(original.to_string());
-    let invalid = RwSignal::new(false);
-
-    let send = move || {
-        let Some(cat) = parse_category(&category.get_untracked()) else {
-            invalid.set(true);
-            return;
-        };
-        invalid.set(false);
-        done.set(true);
-        ctx.mutate(put_back(id, name.clone(), cat));
-        ctx.offer_undo(format!("In lista: {name}"), UndoAction::Unlist(id, original), done);
-    };
     let submit = move |ev: SubmitEvent| {
         ev.prevent_default();
-        send();
+        done.set(true);
+        ctx.mutate(put_back(id, name.clone()));
+        ctx.offer_undo(format!("In lista: {name}"), UndoAction::Unlist(id), done);
     };
 
     view! {
         <form class="input-group input-group-sm row-item" class:d-none=done on:submit=submit>
-            <RowName id name=label title="Rimetti in lista"/>
-            <span class="input-group-text tag">"C"</span>
-            <CategoryInput value=category invalid/>
+            <RowName id name=label area=product.area title="Rimetti in lista"/>
         </form>
     }
 }
 
-/// A product on the shopping list: tap the row when taken, Enter on the category saves it.
+/// A product on the shopping list: tap the row when taken.
 #[component]
 fn ListRow(product: Product, list: Signal<Vec<Product>>) -> impl IntoView {
     let ctx = ctx();
     let id = product.id;
-    let original = product.category;
     let done = RwSignal::new(false);
-    let category = RwSignal::new(original.to_string());
-    let invalid = RwSignal::new(false);
-
-    let color = category_color(original);
+    let area = product.area;
+    let color = area_color(area);
     let form = NodeRef::<leptos::html::Form>::new();
     let leaving = move || ctx.leaving.with(|l| l.iter().any(|p| p.id == id));
     // height of the row, for the closing of its space at the end of the fade
@@ -830,18 +895,8 @@ fn ListRow(product: Product, list: Signal<Vec<Product>>) -> impl IntoView {
         }
     });
     let name = product.name;
-    let save = Callback::new(move |()| match parse_category(&category.get_untracked()) {
-        Some(cat) => {
-            invalid.set(false);
-            if cat != original {
-                ctx.mutate(set_category(id, cat));
-            }
-        }
-        None => invalid.set(true),
-    });
-
     view! {
-        // space before a new category group: it opens and closes smoothly
+        // space before a new area: it opens and closes smoothly
         <div class="group-gap" class:open=move || list.with(|l| starts_group(l, id))></div>
         <form
             node_ref=form
@@ -851,8 +906,7 @@ fn ListRow(product: Product, list: Signal<Vec<Product>>) -> impl IntoView {
             style:--row-height=height
             on:submit=take
         >
-            <RowName id name title="Preso" bold=true color=color on_hold=hold/>
-            <CategoryInput value=category invalid on_commit=Some(save)/>
+            <RowName id name area title="Preso" bold=true color=color on_hold=hold/>
         </form>
     }
 }
@@ -862,7 +916,11 @@ fn ListRow(product: Product, list: Signal<Vec<Product>>) -> impl IntoView {
 #[component]
 fn HeldSection() -> impl IntoView {
     let ctx = ctx();
-    let rows = move || ctx.loaded().held;
+    let rows = move || {
+        let mut held = ctx.loaded().held;
+        sort_list(&mut held, &ctx.area_order());
+        held
+    };
     view! {
         {move || {
             (!rows().is_empty()).then(|| view! {
@@ -892,7 +950,7 @@ fn HeldRow(product: Product) -> impl IntoView {
                 class="form-control name row-btn"
                 type="submit"
                 title="Rimetti nella spesa di adesso"
-                style:color=shown_color(category_color(product.category))
+                style:color=shown_color(area_color(product.area))
             >
                 {product.name}
             </button>
@@ -938,12 +996,13 @@ fn RemovedRow(removed: Removed) -> impl IntoView {
 }
 
 /// Name of the product in a row: a button that submits the row's form (the tap),
-/// and, after a long press, a text field to rename the product (Enter or ✓
-/// saves, Esc or ✕ cancels). Scrolling cancels the long press.
+/// and, after a long press, a text field to rename the product and the choice of
+/// its area (Enter or ✓ saves, Esc or ✕ cancels). Scrolling cancels the long press.
 #[component]
 fn RowName(
     id: i64,
     name: String,
+    area: Option<i64>,
     title: &'static str,
     /// Second line in small type ("Da ricomprare": how often, when).
     #[prop(optional)]
@@ -957,12 +1016,15 @@ fn RowName(
     let ctx = ctx();
     let editing = RwSignal::new(false);
     let draft = RwSignal::new(name.clone());
+    let draft_area = RwSignal::new(area);
+    let areas = Signal::derive(move || ctx.loaded().areas);
     // dragging the name to the right puts the product on hold, like ⏸
     let press = RowGesture::new(
         {
             let name = name.clone();
             move || {
                 draft.set(name.clone());
+                draft_area.set(area);
                 editing.set(true);
             }
         },
@@ -977,8 +1039,18 @@ fn RowName(
         move || {
             editing.set(false);
             let new = draft.get_untracked();
-            if !new.trim().is_empty() && new.trim() != name {
-                ctx.mutate(rename_product(id, new));
+            let new_name = (!new.trim().is_empty() && new.trim() != name).then_some(new);
+            let new_area = draft_area.get_untracked().filter(|a| Some(*a) != area);
+            if new_name.is_some() || new_area.is_some() {
+                ctx.mutate(async move {
+                    if let Some(name) = new_name {
+                        rename_product(id, name).await?;
+                    }
+                    if let Some(area) = new_area {
+                        set_product_area(id, area).await?;
+                    }
+                    Ok(())
+                });
             }
         }
     };
@@ -1065,6 +1137,7 @@ fn RowName(
             >
                 <IconClose/>
             </button>
+            <AreaSelect value=draft_area areas none="Senza area"/>
         </Show>
     }
 }
@@ -1214,36 +1287,24 @@ impl RowGesture {
     }
 }
 
-/// Category field with autocompletion of the reference categories.
+/// Choice of the area of a product; `none`: what is shown while there is none.
 #[component]
-fn CategoryInput(
-    value: RwSignal<String>,
-    #[prop(into)] invalid: Signal<bool>,
-    #[prop(default = None)] on_commit: Option<Callback<()>>,
-    #[prop(into, optional)] placeholder: String,
+fn AreaSelect(
+    value: RwSignal<Option<i64>>,
+    #[prop(into)] areas: Signal<Vec<(i64, String)>>,
+    none: &'static str,
 ) -> impl IntoView {
-    let suggestions = Signal::derive(move || {
-        suggest_categories(&value.get())
-            .into_iter()
-            .map(|(v, label)| Suggestion {
-                label: label.to_string(),
-                hint: v.to_string(),
-                value: v.to_string(),
-            })
-            .collect()
-    });
-    let select = Callback::new(move |s: Suggestion| value.set(s.value));
     view! {
-        <Autocomplete
-            value
-            suggestions
-            on_select=select
-            on_commit
-            invalid
-            class="form-control input-category"
-            placeholder
-            inputmode="numeric"
-        />
+        <select
+            class="form-select area-select"
+            aria-label="Area"
+            on:change=move |ev| value.set(event_target_value(&ev).parse().ok())
+        >
+            <option value="" prop:selected=move || value.get().is_none()>{none}</option>
+            {move || areas.get().into_iter().map(|(id, name)| view! {
+                <option value=id.to_string() prop:selected=move || value.get() == Some(id)>{name}</option>
+            }).collect_view()}
+        </select>
     }
 }
 
@@ -1254,25 +1315,20 @@ pub struct Suggestion {
     pub label: String,
     /// Secondary text shown in grey.
     pub hint: String,
-    /// Payload passed to `on_select`.
-    pub value: String,
+    /// Area of the product.
+    pub area: Option<i64>,
 }
 
 /// Text input with a dropdown of suggestions (mouse/touch and keyboard).
 ///
 /// Must be placed in a positioned container (e.g. a Bootstrap `.input-group`).
-/// `on_commit`, if given, is called on Enter (and after choosing a suggestion)
-/// instead of submitting the enclosing form.
 #[component]
 fn Autocomplete(
     value: RwSignal<String>,
     suggestions: Signal<Vec<Suggestion>>,
     on_select: Callback<Suggestion>,
-    #[prop(default = None)] on_commit: Option<Callback<()>>,
-    #[prop(into, default = Signal::stored(false))] invalid: Signal<bool>,
     #[prop(into)] class: String,
     #[prop(into, optional)] placeholder: String,
-    #[prop(into, default = "text".to_string())] inputmode: String,
 ) -> impl IntoView {
     let open = RwSignal::new(false);
     let active = RwSignal::new(None::<usize>);
@@ -1281,9 +1337,6 @@ fn Autocomplete(
         open.set(false);
         active.set(None);
         on_select.run(s);
-        if let Some(commit) = on_commit {
-            commit.run(());
-        }
     };
     let step = move |delta: isize| {
         let n = suggestions.get_untracked().len() as isize;
@@ -1315,10 +1368,6 @@ fn Autocomplete(
             if let Some(s) = highlighted {
                 ev.prevent_default();
                 choose(s);
-            } else if let Some(commit) = on_commit {
-                ev.prevent_default();
-                open.set(false);
-                commit.run(());
             } else {
                 open.set(false);
             }
@@ -1372,9 +1421,7 @@ fn Autocomplete(
         <input
             type="text"
             class=class
-            class:is-invalid=invalid
             placeholder=placeholder
-            inputmode=inputmode
             autocomplete="off"
             value=value.get_untracked()
             bind:value=value

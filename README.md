@@ -13,8 +13,10 @@ scuro come il telefono (`THEME_SCRIPT` in `src/app.rs`, colori scuri in fondo a
 
 | File                     | Contenuto |
 |--------------------------|-----------|
-| `src/model.rs`           | tipi e logica condivisi server/browser: categorie, colori, suggerimenti |
+| `src/model.rs`           | tipi e logica condivisi server/browser: aree iniziali, colori, suggerimenti |
 | `src/app.rs`             | interfaccia: pagine, form, autocompletamento |
+| `src/app/areas.rs`       | pagina `/aree`: aree, negozi, sequenze |
+| `src/areas.rs`           | aree e negozi nel database (solo server) |
 | `src/api.rs`             | server function chiamate dall'interfaccia |
 | `src/db.rs`              | accesso SQLite (solo server) |
 | `src/icons.rs`           | icone disegnate in SVG (niente file immagine) |
@@ -70,7 +72,7 @@ cargo leptos build --release
   Toccare la riga lo mette in lista; la **×** ("non ora") lo nasconde per un altro intervallo;
   **"Tutti in lista"** (con almeno due proposte) li mette in lista tutti insieme, con "Annulla".
   Servono almeno due acquisti registrati con l'ora per prodotto
-- `/spesa2`: la lista della spesa, raggruppata e colorata per categoria. In fondo, **"Tolti di
+- `/spesa2`: la lista della spesa, raggruppata e colorata per area (dentro ogni area, in ordine alfabetico). In fondo, **"Tolti di
   recente"** mostra gli ultimi 20 prodotti tolti, dal più recente, con l'ora ("oggi 10:32").
   Toccare la riga rimette il prodotto in lista se è stato tolto per sbaglio
 - `/registro` (link "Registro della lista" in fondo a `/spesa2`): cosa è successo alla lista
@@ -80,10 +82,19 @@ cargo leptos build --release
   vengono cancellate (tabella `log` del database). Le stesse righe finiscono anche nel log del
   servizio (`lista: Banane: messo in lista (Alexa)`), e la sincronizzazione con Alexa scrive i
   nomi dei prodotti che ha spostato (`alexa: 2 item(s) moved to the list: banane, pomodorini`)
+- `/aree` (link "Aree e negozi" in fondo a `/spesa2`): le **aree** dei negozi (Verdure, Pane,
+  Surgelati...) e la loro **sequenza in ogni negozio**. Le aree sono comuni a tutti i negozi; si
+  spostano con le frecce o trascinandole dalla maniglia a sinistra (vicino al bordo dello schermo la
+  pagina scorre da sola). Toccando un'area si rinomina e si vedono i suoi
+  prodotti, da spostare in un'altra; un'area senza prodotti si può eliminare. L'area di un
+  prodotto si cambia anche tenendolo premuto nella lista. Il vecchio numero di categoria non si vede
+  più: resta nel database e serve solo, al primo avvio, a dare l'area ai prodotti già esistenti. In cima a
+  `/spesa2` **ogni telefono sceglie il suo negozio** (resta memorizzato nel browser): la lista segue
+  la sequenza di quel negozio. Senza negozio segue l'ordine in cui le aree sono state create
 - il titolo nella barra in alto passa da una pagina all'altra
 - **toccare una riga** fa l'azione della riga (preso, rimetti in lista...); in basso compare per
   5 secondi un avviso come **"Preso: Latte · Annulla"** per annullarla (anche "non ora" e
-  "rimetti in lista": conteggio degli acquisti e categoria tornano come prima)
+  "rimetti in lista": il conteggio degli acquisti torna come prima)
 - su `/spesa2`, la riga del prodotto preso diventa verde, viene barrata e sfuma di lato tra i
   coriandoli (con una breve vibrazione sui telefoni Android); il suo spazio resta finché non è
   sparita del tutto, poi si chiude e il prodotto successivo sale. Quando prendi l'ultimo,
@@ -102,7 +113,7 @@ cargo leptos build --release
   il resto è per la prossima (purché in questa spesa tu abbia preso almeno un prodotto: solo
   accantonando, senza prendere niente, non si chiude nessuna spesa)
   Se un prodotto accantonato viene aggiunto di nuovo (dall'app o da Alexa), torna nella spesa
-- **tenere premuta una riga** (mezzo secondo) permette di rinominare il prodotto: Invio o ✓
+- **tenere premuta una riga** (mezzo secondo) permette di rinominare il prodotto e di cambiarne l'area: Invio o ✓
   salva, Esc o ✕ annulla. Se il nome è già di un altro prodotto, compare un errore e non cambia
   niente. Scorrere la pagina non attiva la modifica
 
@@ -130,8 +141,8 @@ ogni prodotto trovato viene messo nella lista di SpesaApp e cancellato da quella
 Quindi "Alexa, aggiungi il latte alla lista della spesa" finisce qui.
 
 - Un prodotto già esistente viene riconosciuto anche se il nome ha maiuscole e minuscole diverse
-  ("latte soia" → "Latte soia") e mantiene la sua categoria. Un prodotto nuovo va in categoria 0
-  (Varie): la correggi dalla lista.
+  ("latte soia" → "Latte soia") e mantiene la sua area. Un prodotto nuovo va in
+  "Varie": la correggi tenendolo premuto nella lista.
 - Amazon ha chiuso l'API ufficiale delle liste il 1° luglio 2024. SpesaApp usa le stesse API interne
   dell'integrazione "Alexa Devices" di Home Assistant: potrebbero cambiare senza preavviso.
 
@@ -496,18 +507,17 @@ se qualcosa non va, per esempio se l'accesso di rclone a Google Drive è scaduto
 - **Interfaccia**: un solo insieme di componenti al posto dei due template quasi identici.
   Il CSS è un solo file, i colori per gruppo sono calcolati in Rust (prima c'erano 21 classi CSS).
 - **Autocompletamento** scritto in Rust, usabile con tastiera, mouse e touch.
-  I suggerimenti per i prodotti mostrano anche la categoria (es. `66 · Freddi`).
-  Ogni campo categoria propone le categorie di riferimento; sulla lista, scegliere una categoria la salva subito.
-- **Nessun ricaricamento di pagina**: aggiungere, prendere e cambiare categoria aggiornano la pagina
+  I suggerimenti per i prodotti mostrano anche l'area (es. `Freddi`).
+- **Nessun ricaricamento di pagina**: aggiungere, prendere e cambiare area aggiornano la pagina
   sul posto, e il passaggio tra le due pagine avviene nel browser.
-- I campi categoria accettano solo numeri: un valore non valido viene evidenziato e non viene inviato.
+- Al posto del numero di categoria c'è l'area, scelta per nome.
 - I nomi dei prodotti vengono normalizzati anche quando li rinomini (apostrofi tipografici, spazi
   iniziali e finali).
 - La tabella `history` viene creata automaticamente e conserva gli ultimi 400 giorni (prima: le
   ultime 100 voci), per conoscere anche le abitudini mensili. All'avvio il server le aggiunge la colonna `taken_at` (ora in cui il
   prodotto è stato tolto), riempita da un trigger SQLite: funziona anche con l'app Python.
   Le voci registrate prima non hanno l'ora.
-- Tra un gruppo di categorie e l'altro c'è uno spazio (nel template Jinja originale non funzionava).
+- Tra un'area e l'altra c'è uno spazio (nel template Jinja originale non funzionava).
 - Le icone PNG sono sostituite da SVG generati in Rust (`src/icons.rs`).
 - Rimossi l'endpoint `/autocomplete` (non era usato dalle pagine) e il bundle JS di Bootstrap
   (non serviva).
