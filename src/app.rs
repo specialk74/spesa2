@@ -440,15 +440,47 @@ fn UndoNotice() -> impl IntoView {
 /// The browser reconnects by itself if the connection drops (server restart,
 /// phone waking up...): changes may have been missed meanwhile, so the data
 /// is reloaded after every reconnection too.
+///
+/// The connection is closed when the page is left: the browser may keep the page for
+/// the "back" button, connection included, and it opens at most 6 to a site. After six
+/// pages the next one would wait forever.
 #[cfg(feature = "hydrate")]
 fn listen_db_changes(refresh: RwSignal<u32>) {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use wasm_bindgen::JsCast;
+    use wasm_bindgen::closure::Closure;
+
+    let source = Rc::new(RefCell::new(open_db_changes(refresh)));
+    let left = source.clone();
+    let on_leave = Closure::<dyn Fn(web_sys::Event)>::new(move |_| {
+        if let Some(source) = left.take() {
+            source.close();
+        }
+    });
+    // also at the first opening: then the connection is already there
+    let on_show = Closure::<dyn Fn(web_sys::Event)>::new(move |_| {
+        if source.borrow().is_none() {
+            *source.borrow_mut() = open_db_changes(refresh);
+            refresh.update(|n| *n += 1);
+        }
+    });
+    if let Some(window) = web_sys::window() {
+        let _ = window.add_event_listener_with_callback("pagehide", on_leave.as_ref().unchecked_ref());
+        let _ = window.add_event_listener_with_callback("pageshow", on_show.as_ref().unchecked_ref());
+    }
+    // The page lives as long as the app: keep the callbacks forever.
+    on_leave.forget();
+    on_show.forget();
+}
+
+#[cfg(feature = "hydrate")]
+fn open_db_changes(refresh: RwSignal<u32>) -> Option<web_sys::EventSource> {
     use std::cell::Cell;
     use wasm_bindgen::JsCast;
     use wasm_bindgen::closure::Closure;
 
-    let Ok(source) = web_sys::EventSource::new(EVENTS_URL) else {
-        return;
-    };
+    let source = web_sys::EventSource::new(EVENTS_URL).ok()?;
     let reload = move || refresh.update(|n| *n += 1);
 
     let on_change = Closure::<dyn Fn(web_sys::Event)>::new(move |_| reload());
@@ -462,9 +494,9 @@ fn listen_db_changes(refresh: RwSignal<u32>) {
     });
     source.set_onopen(Some(on_open.as_ref().unchecked_ref()));
 
-    // The page lives as long as the app: keep the callbacks forever.
     on_change.forget();
     on_open.forget();
+    Some(source)
 }
 
 #[cfg(not(feature = "hydrate"))]

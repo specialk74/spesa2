@@ -562,6 +562,23 @@ const TESTS = {
         assert(one(db, 'SELECT category FROM spesa WHERE id=4') === 63, 'the number changed');
     },
 
+    async 'navigazione: tante pagine di seguito e "indietro"'(page, db) {
+        // the pages left, kept by the browser for "back", must not keep their connection:
+        // it opens at most 6 to a site
+        const base = await page.eval('location.origin');
+        const open = (path) => Promise.race([page.open(base + path),
+            sleep(6000).then(() => { throw new Error(path + ' never loads'); })]);
+        for (let i = 0; i < 9; i++) await open(['/spesa2', '/aree', '/spesa'][i % 3]);
+        await open('/spesa2');
+        await open('/aree');
+        await page.eval('history.back()');
+        const listed = (name) => page.eval(`location.pathname === '/spesa2' &&
+            [...document.querySelectorAll('form.row-item .row-btn')].some((b) => b.textContent.trim() === '${name}')`);
+        await waitFor('back to the list', () => listed('Pomodorini'));
+        query(db, "INSERT INTO spesa (name, quantity, category, count, toTake) VALUES ('Dopo indietro', 0, 0, 0, 1)");
+        await waitFor('still updated by itself', () => listed('Dopo indietro'));
+    },
+
     async 'navigazione nella pagina (WASM attivo)'(page) {
         await page.eval(`window.__same = 1; document.querySelector('.navbar-brand').click()`);
         await waitFor('on /spesa2 without reloading', () => page.eval(`location.pathname === '/spesa2' && window.__same === 1`));
