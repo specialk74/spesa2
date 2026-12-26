@@ -34,6 +34,20 @@ NOTIFY_SUCCESS=${NOTIFY_SUCCESS:-0}
 # for tests only: another GitHub (a fake one) and another way to restart
 GITHUB_API=${GITHUB_API:-https://api.github.com}
 GITHUB_DOWNLOAD=${GITHUB_DOWNLOAD:-https://github.com}
+# Token GitHub facoltativo, di sola lettura, comune a tutte le app del Pi: le API di GitHub
+# senza token concedono 60 richieste l'ora per indirizzo, e gli script delle app (ogni 5
+# minuti) le esaurivano. Con il token sono 5000. Senza token, o se GitHub lo rifiuta, la
+# richiesta riparte anonima come prima.
+GITHUB_TOKEN_FILE=${GITHUB_TOKEN_FILE:-$HOME/.config/github-token}
+GITHUB_TOKEN=$([[ -r $GITHUB_TOKEN_FILE ]] && tr -d ' \r\n' < "$GITHUB_TOKEN_FILE" || true)
+# curl verso le API di GitHub; il token passa da un file descriptor, non dagli argomenti
+# (che sul Pi chiunque vede con ps)
+gh_api() {
+    if [[ -n $GITHUB_TOKEN ]] && curl -H @<(printf 'Authorization: Bearer %s\n' "$GITHUB_TOKEN") "$@"; then
+        return 0
+    fi
+    curl "$@"
+}
 RESTART=${RESTART:-"sudo -n systemctl restart $PI_SERVICES"}
 TARGET=armv7-unknown-linux-musleabihf
 FAILED_FILE=$DIR/.release-fallita
@@ -70,9 +84,9 @@ running=$(curl -s -m 10 "http://127.0.0.1:$port/spesa" | sed -n 's/.*SpesaApp - 
 # --- which release ------------------------------------------------------------
 api=$GITHUB_API/repos/$GITHUB_REPO/releases
 if [[ -n $RELEASE ]]; then
-    info=$(curl -fsS -m 30 "$api/tags/v$RELEASE") || { log "release v$RELEASE non trovata"; exit 1; }
+    info=$(gh_api -fsS -m 30 "$api/tags/v$RELEASE") || { log "release v$RELEASE non trovata"; exit 1; }
 else
-    info=$(curl -fsS -m 30 "$api/latest") || { [[ $AUTO == 1 ]] && exit 0; log "GitHub non risponde"; exit 1; }
+    info=$(gh_api -fsS -m 30 "$api/latest") || { [[ $AUTO == 1 ]] && exit 0; log "GitHub non risponde"; exit 1; }
 fi
 VERSION=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["tag_name"].lstrip("v"))' <<<"$info")
 
